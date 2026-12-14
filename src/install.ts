@@ -297,8 +297,17 @@ export function installService(): Step {
 `;
     writeFileAtomic(launchdPlistPath(), plist);
     const uid = String(process.getuid ? process.getuid() : 501);
-    run('launchctl', ['bootout', `gui/${uid}/${SERVICE_LABEL}`]);
-    const ok = run('launchctl', ['bootstrap', `gui/${uid}`, launchdPlistPath()]) || run('launchctl', ['load', '-w', launchdPlistPath()]);
+    const target = `gui/${uid}/${SERVICE_LABEL}`;
+    run('launchctl', ['bootout', target]);
+    // bootout returns before launchd has removed the job (a busy daemon can take seconds to die), and bootstrap
+    // fails while it is still there: 2.35.2's update left the service unloaded and the proxy down (2026-12-14).
+    for (let i = 0; i < 40 && run('launchctl', ['print', target]); i++) run('sleep', ['0.25']);
+    let ok = false;
+    for (let i = 0; i < 5 && !ok; i++) {
+      if (i) run('sleep', ['1']);
+      ok = run('launchctl', ['bootstrap', `gui/${uid}`, launchdPlistPath()]) || run('launchctl', ['print', target]);
+    }
+    if (!ok) ok = run('launchctl', ['load', '-w', launchdPlistPath()]);
     state.service = 'launchd';
     writeJsonAtomic(statePath(), state);
     return { target: 'service', ok, message: ok ? 'launchd agent installed (starts at login, auto-restarts)' : `Wrote ${launchdPlistPath()} but launchctl failed; run: launchctl load -w "${launchdPlistPath()}"` };
