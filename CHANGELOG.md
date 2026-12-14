@@ -4,6 +4,7 @@ Grug keep list of what change. Newest on top. Each `## x.y.z` section becomes th
 
 ## 2.35.2
 - **Fix: background memory upkeep piled up and took the proxy down.** A `grug maintain` run on a big history takes a minute or more, but the memory lock counted as stale after 60 s, so the next session end started a second run next to the live one. Both slowed down, more joined, and on one machine ~40 ran for up to 10 hours, each saving over the others (so the same ~3,200 sessions were re-ingested every time). The daemon also ran upkeep in-process, which kept the proxy from answering. Now a lock held by a live process is never broken (20 min last resort), hooks start upkeep only when none is running and the last finished over 10 min ago, and the daemon runs it in a child process.
+- `grug doctor`: when the daemon is alive but not answering, the fix line now names `kill <pid>` (the service restarts it) instead of `grug daemon &`, which only fails with "address already in use"; the suggestion no longer carries a shell `#` comment.
 
 ## 2.35.1
 - **Fix: `grug doctor` lost the "plugins off but still loaded" warning right after `grug update`.** It took settings.json's last write as the moment the plugins were turned off, and the update itself rewrites that file, so every earlier session looked older than the switch and doctor showed ✅ again. It now dates each plugin's switch from grug's own settings backups (`~/.grug/backups`): the newest backup where the plugin was not yet off.

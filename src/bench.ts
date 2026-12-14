@@ -330,7 +330,7 @@ export async function runBench(opts: BenchOptions): Promise<{ results: ArmResult
   const log = opts.log || (() => {});
   const cfg = loadConfig();
   const up = await proxyHealth(cfg.port);
-  if (!up) throw new Error(`grug proxy is not running on :${cfg.port} (start it: grug daemon &)`);
+  if (!up) throw new Error(`grug proxy is not running on :${cfg.port} (start it: grug install)`);
   const hooksInstalled = health().hooks;
   const ownBuild = hooksInstalled && path.resolve(benchCli()) !== path.resolve(installedCli());
   ownBuildRun = ownBuild;

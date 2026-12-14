@@ -386,8 +386,24 @@ export function advice(proxyUp: boolean | null): Advice[] {
   if (!h.hooks) out.push({ level: 'fix', text: 'Claude Code hooks are not installed; memory and read-guard are idle.', cmd: 'npx github:swaraj792725/grugbrain install' });
   else if (!h.appInstalled) out.push({ level: 'fix', text: `Hooks are installed but the runtime at ${paths.app()} is missing.`, cmd: 'npx github:swaraj792725/grugbrain install' });
   if (h.appInstalled && !h.nodeExists) out.push({ level: 'fix', text: 'The Node binary grug was installed with is gone (nvm/brew upgrade?).', cmd: 'npx github:swaraj792725/grugbrain install' });
-  if (h.proxyConfigured && proxyUp === false)
-    out.push({ level: 'fix', text: 'Claude Code points at the proxy but it is not running. Claude Code requests will fail until it is up.', cmd: 'grug daemon &   # or: grug install' });
+  if (h.proxyConfigured && proxyUp === false) {
+    // A live daemon that does not answer holds the port: starting another only fails with EADDRINUSE.
+    let stuck = 0;
+    try {
+      const pid = parseInt(fs.readFileSync(paths.pid(), 'utf8'), 10);
+      if (pid && pid !== process.pid) {
+        process.kill(pid, 0);
+        stuck = pid;
+      }
+    } catch {
+      /* no daemon */
+    }
+    out.push(
+      stuck
+        ? { level: 'fix', text: `Claude Code points at the proxy, but grug's daemon (pid ${stuck}) is not answering on :${cfg.port}. Claude Code requests will fail until it is up; the service starts a fresh one after it stops.`, cmd: `kill ${stuck}` }
+        : { level: 'fix', text: 'Claude Code points at the proxy but it is not running. Claude Code requests will fail until it is up.', cmd: 'grug install' }
+    );
+  }
   const traffic = trafficCheck();
   if (h.proxyConfigured && traffic.sessions > 0 && traffic.requests === 0 && traffic.metered === 0)
     out.push({ level: 'fix', text: `Claude Code ran ${traffic.sessions} session(s) today but no API calls reached grug's proxy: something else (another proxy tool?) sets its base URL. Measured stats stay at 0 until fixed.`, cmd: 'in Claude Code: /status (look at the base URL)' });
