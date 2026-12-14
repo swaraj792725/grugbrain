@@ -4672,3 +4672,29 @@ describe('baggage, ignored plugin switches, model notice', () => {
     expect((h2 as any).systemMessage).toContain('Fable 5.2');
   });
 });
+
+describe('memory upkeep does not pile up', () => {
+  it('a lock held by a live process is never broken on age; a dead holder frees it; due waits for the gap', async () => {
+    const { memoryLockHeld, maintainDue, withMemoryLock } = await import('../src/memory/maintain.js');
+    const lock = path.join(paths.home(), 'memory.lock');
+    fs.mkdirSync(paths.home(), { recursive: true });
+    fs.rmSync(path.join(paths.home(), 'maintain-last'), { force: true });
+    // Live holder (the test runner's parent), lock written 5 minutes ago: still held.
+    fs.writeFileSync(lock, String(process.ppid));
+    const old = new Date(Date.now() - 5 * 60e3);
+    fs.utimesSync(lock, old, old);
+    expect(memoryLockHeld()).toBe(true);
+    expect(maintainDue()).toBe(false);
+    expect(withMemoryLock(() => 1)).toBeNull();
+    // Holder gone: free at once.
+    fs.writeFileSync(lock, '999999');
+    expect(memoryLockHeld()).toBe(false);
+    expect(maintainDue()).toBe(true);
+    expect(withMemoryLock(() => 2)).toBe(2);
+    expect(fs.existsSync(lock)).toBe(false);
+    // Just finished: not due again for 10 minutes.
+    fs.writeFileSync(path.join(paths.home(), 'maintain-last'), '1');
+    expect(maintainDue()).toBe(false);
+    expect(maintainDue(10 * 60e3, Date.now() + 11 * 60e3)).toBe(true);
+  });
+});

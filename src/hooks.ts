@@ -14,7 +14,7 @@ import { summarizeTestOutput } from './compress/testsum.js';
 import { applyCommandRules } from './compress/cmdrules.js';
 import { compactJson } from './compress/jsoncompact.js';
 import { buildBrief, recall } from './memory/brief.js';
-import { withMemoryLock } from './memory/maintain.js';
+import { maintainDue, withMemoryLock } from './memory/maintain.js';
 import { addNote, appendBuffer, BufferEvent, loadMemory, projectKey, readBuffer, saveMemory } from './memory/store.js';
 import { recordActivity } from './stats.js';
 import { appSummaryLine, statusLineShown } from './statusline.js';
@@ -539,7 +539,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       }
       if (event === 'session-end') appendBuffer(sid, { t: 'end', ts: now, reason: input.reason });
       else appendBuffer(sid, { t: 'compact', ts: now });
-      spawnDetached(['maintain']);
+      if (maintainDue()) spawnDetached(['maintain']);
       return null;
     }
   }
