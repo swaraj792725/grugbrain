@@ -124,6 +124,10 @@ export interface GrugConfig {
     /** Only when the extra cost of that cold reply is at least this many dollars (API-equivalent). */
     minExtraUsd: number;
   };
+  /** Tell the user once per session when the chat runs on a model priced above Opus 5.5 (Fable), with the per-reply cost. */
+  modelAlert: {
+    enabled: boolean;
+  };
   /** Let Claude Code compact on its own at this context size (0 = leave Claude Code's default). grug restores its handoff afterwards. */
   autoCompact: {
     windowTokens: number;
@@ -304,6 +308,9 @@ export function defaultConfig(): GrugConfig {
     idleAlert: {
       enabled: true,
       minExtraUsd: 0.25
+    },
+    modelAlert: {
+      enabled: true
     },
     autoCompact: {
       windowTokens: 150000,

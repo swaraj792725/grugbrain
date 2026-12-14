@@ -36,6 +36,14 @@ export interface PluginPlan {
 
 const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(userHome(), '.claude');
 
+function manifestName(dir: string): string | undefined {
+  for (const f of [path.join(dir, '.claude-plugin', 'plugin.json'), path.join(dir, 'plugin.json')]) {
+    const r = readJson<any>(f);
+    if (r.ok && typeof r.value?.name === 'string' && /^[\w.-]+$/.test(r.value.name)) return r.value.name;
+  }
+  return undefined;
+}
+
 /** Plugins installed for the user: synced from claude.ai, and user-scope marketplace installs. Project-scope ones live in project settings and are left alone. */
 export function installedPlugins(): InstalledPlugin[] {
   const out = new Map<string, InstalledPlugin>();
@@ -55,7 +63,10 @@ export function installedPlugins(): InstalledPlugin[] {
     }
     for (const f of names) {
       const m = /^(.+)\.meta\.json$/.exec(f);
-      if (m && names.includes(m[1])) out.set(`${m[1]}@synced`, { key: `${m[1]}@synced`, name: m[1] });
+      if (!m || !names.includes(m[1])) continue;
+      // The folder can be an id (seen 2026-12: small-business synced as dab4db2f-...): the plugin's own name is in its manifest.
+      const name = manifestName(path.join(synced, r, m[1])) || m[1];
+      out.set(`${name}@synced`, { key: `${name}@synced`, name });
     }
   }
   const inst = readJson<any>(path.join(claudeDir(), 'plugins', 'installed_plugins.json'));
@@ -249,4 +260,59 @@ export function stripPluginSlim(settings: any): number {
   }
   saveSlimState({ plugins: {} });
   return n;
+}
+
+/**
+ * Plugins set off in settings that still load. Claude Code 2.1.345 in the desktop app ignores
+ * `enabledPlugins: false` for plugins synced from claude.ai (seen 2026-12-14: all 8 off in settings, their skills and
+ * MCP servers still in every session), so the only proof is the transcript: a session started after the setting
+ * changed that still lists the plugin's skills, agents or MCP servers.
+ */
+export function stillLoaded(days = 3): { key: string; name: string; seen: number }[] {
+  const settings = readJson<any>(settingsFile());
+  const enabled: Record<string, unknown> = settings.ok && settings.value?.enabledPlugins && typeof settings.value.enabledPlugins === 'object' ? settings.value.enabledPlugins : {};
+  const off = installedPlugins().filter((p) => enabled[p.key] === false);
+  if (!off.length) return [];
+  let since = 0; // the setting is older than settings.json's last write; sessions from before that prove nothing
+  try {
+    since = fs.statSync(settingsFile()).mtimeMs;
+  } catch {
+    return [];
+  }
+  const names = off.map((p) => p.name);
+  const seen: Record<string, number> = {};
+  for (const f of transcripts(days)) {
+    let text = '';
+    try {
+      text = fs.readFileSync(f, 'utf8');
+    } catch {
+      continue;
+    }
+    const hit = new Set<string>();
+    for (const line of linesWith(text, '"attachment"')) {
+      if (!/"(skill_listing|deferred_tools_delta|agent_listing_delta|mcp_instructions_delta)"/.test(line)) continue;
+      let e: any;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if ((tsOf(e) || 0) < since) continue;
+      const a = e.attachment || {};
+      const items = [
+        ...(Array.isArray(a.names) ? a.names : []),
+        ...(a.type === 'deferred_tools_delta' && Array.isArray(a.addedLines) ? a.addedLines : []),
+        ...(Array.isArray(a.addedTypes) ? a.addedTypes : []),
+        ...(Array.isArray(a.addedNames) ? a.addedNames : []),
+        ...(Array.isArray(a.needsAuthMcpServers) ? a.needsAuthMcpServers : []),
+        ...(Array.isArray(a.pendingMcpServers) ? a.pendingMcpServers : [])
+      ];
+      for (const n of items) if (typeof n === 'string') {
+        const p = ownerOf(names, n) || ownerOf(names, n, true);
+        if (p) hit.add(p);
+      }
+    }
+    for (const p of hit) seen[p] = (seen[p] || 0) + 1;
+  }
+  return off.filter((p) => seen[p.name]).map((p) => ({ key: p.key, name: p.name, seen: seen[p.name] }));
 }

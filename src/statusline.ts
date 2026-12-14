@@ -14,6 +14,7 @@ import { computeSavings } from './savings.js';
 import { readActivity } from './stats.js';
 import { effectiveWindow } from './floor.js';
 import { GRUG_FACE, grugScene, type GrugScene } from './grugart.js';
+import { modelNotice, sidOf } from './modelnotice.js';
 
 /** Context size at which the line turns to a /clear hint: 80% of the window grug applies. */
 const alertLimit = (cfg: ReturnType<typeof loadConfig>) => {
@@ -307,5 +308,8 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
   if (idleMs > (cs.oneHourCache ? 3600000 : 300000) && cs.tokens > 0) alerts.push('cache expired while idle: next reply re-reads the context at full price');
   const last = lastAction(now);
   const grug = grugScene({ kind: last?.kind, alerts, busy, idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd, from });
+  // After the scene: a one-off notice is toasted (alerts[0] changed), not acted out.
+  const note = transcriptPath ? modelNotice(cfg, sidOf(transcriptPath), cs.model, cs.tokens, now) : undefined;
+  if (note) alerts.unshift(note);
   return { savedPct: saved?.pct, netUsd: saved?.netUsd, tokens: cs.tokens, limit, idleMs, recent: last?.msg, alerts, grug };
 }

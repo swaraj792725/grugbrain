@@ -4554,3 +4554,113 @@ describe('chat <-> Code bridge', () => {
     expect(JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers.grugbrain.env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
   });
 });
+
+describe('baggage, ignored plugin switches, model notice', () => {
+  const write = (file: string, lines: any[]) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  };
+  const reply = (ts: string, usage: any, model = 'claude-opus-5-5') => ({ type: 'assistant', timestamp: ts, message: { model, usage, content: [{ type: 'text', text: 'ok' }] } });
+
+  it('measures what the first reply after the last real compaction carries', async () => {
+    const { baggage, baggageLines, baggageFixes } = await import('../src/baggage.js');
+    const f = path.join(tmp, 'b.jsonl');
+    const t = new Date().toISOString();
+    const tools = Array.from({ length: 1000 }, (_, i) => `mcp__shop__tool_number_${i}`);
+    write(f, [
+      { type: 'system', subtype: 'compact_boundary', timestamp: t, compactMetadata: { preTokens: 190000 } },
+      reply(t, { input_tokens: 5, cache_read_input_tokens: 50000, cache_creation_input_tokens: 10000 }),
+      // A tool result that only mentions the word is not a compaction.
+      { type: 'user', timestamp: t, message: { content: [{ type: 'tool_result', content: 'grep "compact_boundary" found 3' }] } },
+      { type: 'system', subtype: 'compact_boundary', timestamp: t },
+      { type: 'user', isCompactSummary: true, timestamp: t, message: { content: 'Summary: '.padEnd(8000, 'x') } },
+      { type: 'attachment', timestamp: t, attachment: { type: 'deferred_tools_delta', addedLines: tools } },
+      { type: 'attachment', timestamp: t, attachment: { type: 'skill_listing', skillCount: 2, names: ['shop:a', 'seo:b'], content: '- shop:a: '.padEnd(30000, 'y') } },
+      { type: 'attachment', timestamp: t, attachment: { type: 'invoked_skills', skills: [{ name: 'deep', path: 'x', content: 'z'.repeat(16000) }] } },
+      { type: 'api-request-shape', timestamp: t, shape: { tools: [{ name: 'Bash', description: 'd'.repeat(4000) }, { name: 'mcp__shop__x', description: 'd'.repeat(2000) }] } },
+      { ...reply(t, { input_tokens: 10, cache_read_input_tokens: 40000, cache_creation_input_tokens: 60000 }), isSidechain: true }, // subagent: skipped
+      reply(t, { input_tokens: 10, cache_read_input_tokens: 40000, cache_creation_input_tokens: 60000 })
+    ]);
+    const b = baggage(f)!;
+    expect(b.after).toBe('compaction');
+    expect(b.total).toBe(100010);
+    expect(b.cached).toBe(40000);
+    const by = Object.fromEntries(b.parts.map((p) => [p.key, p]));
+    expect(by.tools.detail).toContain("1000 tools; shop 1000");
+    expect(by.skills.tokens).toBeGreaterThan(5000);
+    expect(by.invoked.detail).toBe('deep');
+    expect(by.summary.tokens).toBeGreaterThan(1500);
+    expect(b.defs).toMatchObject({ count: 2 });
+    expect(b.defs!.detail).toContain('Claude Code built-in');
+    expect(baggageLines(b).at(-1)).toContain('the rest');
+    expect(baggageFixes(b).join('\n')).toMatch(/connectors[\s\S]*plugins[\s\S]*\/clear/);
+
+    // The newest compaction has no reply yet: fall back to the one before.
+    fs.appendFileSync(f, JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: t }) + '\n');
+    expect(baggage(f)!.total).toBe(100010);
+    // No compaction at all: session start.
+    write(f, [{ type: 'attachment', timestamp: t, attachment: { type: 'skill_listing', names: [], content: 'x' } }, reply(t, { input_tokens: 1, cache_read_input_tokens: 2, cache_creation_input_tokens: 3 })]);
+    expect(baggage(f)).toMatchObject({ after: 'start', total: 6 });
+  });
+
+  it('names synced plugins from plugin.json and finds ones that are off in settings but still load', async () => {
+    const { installedPlugins, stillLoaded } = await import('../src/pluginslim.js');
+    const claude = path.join(tmp, '.claude');
+    const round = path.join(claude, 'plugins', 'synced', 'r1');
+    const id = 'dab4db2f-d14c-4d0a-80d8-66f3f8b59717';
+    fs.mkdirSync(path.join(round, id, '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(path.join(round, id, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'small-business' }));
+    fs.writeFileSync(path.join(round, `${id}.meta.json`), '{}');
+    for (const n of ['seo', 'quiet']) {
+      fs.mkdirSync(path.join(round, n), { recursive: true });
+      fs.writeFileSync(path.join(round, `${n}.meta.json`), '{}');
+    }
+    expect(installedPlugins().map((p) => p.key).sort()).toEqual(['quiet@synced', 'seo@synced', 'small-business@synced']);
+
+    const settings = path.join(claude, 'settings.json');
+    fs.writeFileSync(settings, JSON.stringify({ enabledPlugins: { 'small-business@synced': false, 'seo@synced': false, 'quiet@synced': false } }));
+    const before = new Date(Date.now() - 3600e3).toISOString(); // older than the switch: proves nothing
+    const after = new Date(Date.now() + 1000).toISOString();
+    const dir = path.join(claude, 'projects', '-tmp-x');
+    write(path.join(dir, 'a.jsonl'), [
+      { type: 'attachment', timestamp: before, attachment: { type: 'skill_listing', names: ['quiet:thing'] } },
+      { type: 'attachment', timestamp: after, attachment: { type: 'skill_listing', names: ['small-business:router'] } },
+      { type: 'attachment', timestamp: after, attachment: { type: 'deferred_tools_delta', addedLines: ['mcp__plugin_seo_api__go'] } }
+    ]);
+    write(path.join(dir, 'b.jsonl'), [{ type: 'attachment', timestamp: after, attachment: { type: 'deferred_tools_delta', needsAuthMcpServers: ['plugin:small-business:gmail'] } }]);
+    const r = stillLoaded();
+    expect(Object.fromEntries(r.map((p) => [p.name, p.seen]))).toEqual({ 'small-business': 2, seo: 1 });
+    // Back on in settings: nothing to report.
+    fs.writeFileSync(settings, JSON.stringify({ enabledPlugins: { 'small-business@synced': true } }));
+    expect(stillLoaded()).toEqual([]);
+  });
+
+  it('tells the user once per session when the chat runs on a model priced above Opus', async () => {
+    const { modelNotice, modelLabel } = await import('../src/modelnotice.js');
+    expect(modelLabel('claude-fable-5-2')).toBe('Fable 5.2');
+    expect(modelLabel('claude-opus-5-5')).toBe('Opus 5.5');
+    const cfg = loadConfig();
+    expect(modelNotice(cfg, 's1', 'claude-opus-5-5', 150000, Date.now())).toBeUndefined();
+    expect(modelNotice(cfg, 's1', 'claude-sonnet-5-5', 150000, Date.now())).toBeUndefined();
+    const n = modelNotice(cfg, 's1', 'claude-fable-5-2', 150000, Date.now())!;
+    expect(n).toContain('Fable 5.2: 2.5x Opus 5.5');
+    expect(n).toContain('$0.15 vs $0.06 a reply at 150k');
+    expect(modelNotice(cfg, 's1', 'claude-fable-5-2', 150000, Date.now())).toBeUndefined(); // once
+    expect(modelNotice({ ...cfg, modelAlert: { enabled: false } }, 's2', 'claude-fable-5-2', 150000, Date.now())).toBeUndefined();
+
+    // Through the hooks: terminal gets a systemMessage; the app gets it in appStatus alerts instead.
+    const f = path.join(tmp, '.claude', 'projects', '-p', 'sess-f.jsonl');
+    write(f, [reply(new Date().toISOString(), { input_tokens: 10, cache_read_input_tokens: 100000, cache_creation_input_tokens: 0 }, 'claude-fable-5-2')]);
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop';
+    const h1 = await runHook('user-prompt', { session_id: 'sess-f', cwd: tmp, transcript_path: f, prompt: 'hello there' } as any);
+    expect(JSON.stringify(h1 || {})).not.toContain('Fable');
+    const { appStatus } = await import('../src/statusline.js');
+    expect(appStatus(f).alerts[0]).toContain('Fable 5.2');
+    expect(appStatus(f).alerts.join()).not.toContain('Fable');
+    delete process.env.CLAUDE_CODE_ENTRYPOINT;
+    const f2 = f.replace('sess-f', 'sess-g');
+    fs.copyFileSync(f, f2);
+    const h2 = await runHook('user-prompt', { session_id: 'sess-g', cwd: tmp, transcript_path: f2, prompt: 'hello there' } as any);
+    expect((h2 as any).systemMessage).toContain('Fable 5.2');
+  });
+});
