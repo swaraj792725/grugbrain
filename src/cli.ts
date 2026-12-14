@@ -474,7 +474,8 @@ async function main() {
     }
 
     case 'maintain': {
-      const r = maintain();
+      // --daemon: started by the daemon in its own process (so the proxy never waits on it); skips sessions still active.
+      const r = maintain(flags.has('--daemon') ? { quietMs: 10 * 60 * 1000 } : {});
       if (!r) console.log('memory busy (another maintenance is running)');
       else if (!process.env.GRUG_QUIET)
         console.log(`memory: +${r.ingested} sessions · folded ${r.folded} · merged ${r.merged} · pruned ${r.pruned} · ${r.nodes} nodes\ngraph: ${r.graph}\nvault: ${r.vaultDir}`);

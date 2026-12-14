@@ -12,11 +12,51 @@ import { writeGraphHtml } from './graphhtml.js';
 import { consolidate, ingestPending, loadMemory, MemoryDB, saveMemory } from './store.js';
 import { exportVault } from './vault.js';
 
-const LOCK_STALE_MS = 60000;
+// A maintain run on a big history takes a minute or more. Breaking the lock on age alone (it was 60 s) let a second run
+// start next to a live one; both slowed down, more broke in, and ~40 piled up for hours, each saving over the others
+// (2026-12-14). A lock is stale only when its holder is gone, or after LOCK_MAX_MS as a last resort.
+const LOCK_MAX_MS = 20 * 60 * 1000;
+const lockFile = () => path.join(paths.home(), 'memory.lock');
+const lastFile = () => path.join(paths.home(), 'maintain-last');
+
+function alive(pid: number): boolean {
+  if (!pid || pid === process.pid) return pid === process.pid;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === 'EPERM';
+  }
+}
+
+/** Is the memory lock held by a live process (and not ancient)? */
+export function memoryLockHeld(now = Date.now()): boolean {
+  try {
+    const st = fs.statSync(lockFile());
+    if (now - st.mtimeMs > LOCK_MAX_MS) return false;
+    const pid = parseInt(fs.readFileSync(lockFile(), 'utf8'), 10);
+    return Number.isFinite(pid) ? alive(pid) : now - st.mtimeMs < 60000;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Should a hook / the daemon start a background maintain now? Not while one runs, and not within `gapMs` of the last
+ * finished one: sessions end and compact many times an hour across parallel chats.
+ */
+export function maintainDue(gapMs = 10 * 60 * 1000, now = Date.now()): boolean {
+  if (memoryLockHeld(now)) return false;
+  try {
+    return now - fs.statSync(lastFile()).mtimeMs >= gapMs;
+  } catch {
+    return true;
+  }
+}
 
 export function withMemoryLock<T>(fn: () => T): T | null {
   ensureDir(paths.home());
-  const lock = path.join(paths.home(), 'memory.lock');
+  const lock = lockFile();
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
       const fd = fs.openSync(lock, 'wx');
@@ -34,7 +74,7 @@ export function withMemoryLock<T>(fn: () => T): T | null {
     } catch (err: any) {
       if (err.code !== 'EEXIST') throw err;
       try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock);
+        if (!memoryLockHeld()) fs.unlinkSync(lock);
       } catch {
         /* raced */
       }
@@ -80,6 +120,11 @@ export function maintain(opts: { quietMs?: number } = {}): MaintainResult | null
         kind: 'consolidate',
         msg: `Memory: +${ingested} session(s), folded ${rep.folded}, merged ${rep.merged}, pruned ${rep.pruned} → ${rep.nodes} nodes`
       });
+    }
+    try {
+      fs.writeFileSync(lastFile(), String(Date.now()));
+    } catch {
+      /* best-effort */
     }
     return { ingested, ...rep, vaultDir, graph: paths.graphHtml() };
   });

@@ -6,7 +6,8 @@
 
 import * as fs from 'node:fs';
 import { ensureDir, loadConfig, paths } from './config.js';
-import { maintain } from './memory/maintain.js';
+import { maintainDue } from './memory/maintain.js';
+import { spawnDetached } from './hooks.js';
 import { proxyHealth, startProxy } from './proxy/server.js';
 import { cachedUpdate, checkForUpdate } from './update.js';
 import { recordActivity } from './stats.js';
@@ -32,9 +33,9 @@ export async function runDaemon(): Promise<void> {
     } catch (err: any) {
       console.error('meter failed:', err?.message);
     }
+    // Memory upkeep runs in a child process: in here it blocked the proxy for a minute or more every 30 minutes.
     try {
-      const r = maintain({ quietMs: 10 * 60 * 1000 });
-      if (r && r.ingested) console.log(`[${new Date().toISOString()}] memory: +${r.ingested} sessions, ${r.nodes} nodes`);
+      if (maintainDue(20 * 60 * 1000)) spawnDetached(['maintain', '--daemon']);
     } catch (err: any) {
       console.error('maintain failed:', err?.message);
     }
