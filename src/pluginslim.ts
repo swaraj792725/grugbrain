@@ -9,7 +9,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { backupFile, readJson, userHome, writeJsonAtomic } from './config.js';
+import { backupFile, paths, readJson, userHome, writeJsonAtomic } from './config.js';
 import { linesWith, loadSlimState, saveSlimState, settingsFile, transcripts, tsOf } from './slim.js';
 
 export interface InstalledPlugin {
@@ -263,6 +263,41 @@ export function stripPluginSlim(settings: any): number {
 }
 
 /**
+ * When each plugin key was last seen NOT off: grug backs settings.json up before every write it makes
+ * (~/.grug/backups/settings.json.<ISO stamp>.bak), so the newest backup where the key is not false is the latest
+ * moment the plugin could still have been on. No such backup: off for as long as grug has known (0). Keyed by plugin name.
+ */
+export function offSince(keys: string[], dir = paths.backups()): Record<string, number> {
+  const out: Record<string, number> = {};
+  let files: { at: number; file: string }[] = [];
+  try {
+    files = fs
+      .readdirSync(dir)
+      .map((f) => {
+        const m = /^settings\.json\.(\d{4}-\d\d-\d\dT)(\d\d)-(\d\d)-(\d\d)-(\d{3})Z\.bak$/.exec(f);
+        return m ? { at: Date.parse(`${m[1]}${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`), file: path.join(dir, f) } : undefined;
+      })
+      .filter((x): x is { at: number; file: string } => !!x && Number.isFinite(x.at))
+      .sort((a, b) => b.at - a.at);
+  } catch {
+    /* no backups */
+  }
+  const left = new Set(keys);
+  for (const b of files) {
+    if (!left.size) break;
+    const r = readJson<any>(b.file);
+    if (!r.ok) continue;
+    const ep = r.value?.enabledPlugins || {};
+    for (const key of [...left])
+      if (ep[key] !== false) {
+        out[key.replace(/@[^@]*$/, '')] = b.at;
+        left.delete(key);
+      }
+  }
+  return out;
+}
+
+/**
  * Plugins set off in settings that still load. Claude Code 2.1.345 in the desktop app ignores
  * `enabledPlugins: false` for plugins synced from claude.ai (seen 2026-12-14: all 8 off in settings, their skills and
  * MCP servers still in every session), so the only proof is the transcript: a session started after the setting
@@ -273,12 +308,9 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
   const enabled: Record<string, unknown> = settings.ok && settings.value?.enabledPlugins && typeof settings.value.enabledPlugins === 'object' ? settings.value.enabledPlugins : {};
   const off = installedPlugins().filter((p) => enabled[p.key] === false);
   if (!off.length) return [];
-  let since = 0; // the setting is older than settings.json's last write; sessions from before that prove nothing
-  try {
-    since = fs.statSync(settingsFile()).mtimeMs;
-  } catch {
-    return [];
-  }
+  // Sessions from before a plugin was switched off prove nothing. settings.json's own mtime is no clock for that:
+  // grug update (and the app) rewrite the file, which hid every earlier session (found 2026-12-14 right after updating).
+  const since = offSince(off.map((p) => p.key));
   const names = off.map((p) => p.name);
   const seen: Record<string, number> = {};
   for (const f of transcripts(days)) {
@@ -297,7 +329,7 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
       } catch {
         continue;
       }
-      if ((tsOf(e) || 0) < since) continue;
+      const ts = tsOf(e) || 0;
       const a = e.attachment || {};
       const items = [
         ...(Array.isArray(a.names) ? a.names : []),
@@ -309,7 +341,7 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
       ];
       for (const n of items) if (typeof n === 'string') {
         const p = ownerOf(names, n) || ownerOf(names, n, true);
-        if (p) hit.add(p);
+        if (p && ts >= (since[p] || 0)) hit.add(p);
       }
     }
     for (const p of hit) seen[p] = (seen[p] || 0) + 1;

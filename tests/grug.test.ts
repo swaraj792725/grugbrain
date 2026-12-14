@@ -4628,8 +4628,16 @@ describe('baggage, ignored plugin switches, model notice', () => {
       { type: 'attachment', timestamp: after, attachment: { type: 'deferred_tools_delta', addedLines: ['mcp__plugin_seo_api__go'] } }
     ]);
     write(path.join(dir, 'b.jsonl'), [{ type: 'attachment', timestamp: after, attachment: { type: 'deferred_tools_delta', needsAuthMcpServers: ['plugin:small-business:gmail'] } }]);
+    // grug's backup from 30 min ago still had `quiet` on: its listing from an hour ago proves nothing.
+    const stamp = new Date(Date.now() - 1800e3).toISOString().replace(/[:.]/g, '-');
+    fs.mkdirSync(paths.backups(), { recursive: true });
+    fs.writeFileSync(path.join(paths.backups(), `settings.json.${stamp}.bak`), JSON.stringify({ enabledPlugins: { 'small-business@synced': false, 'seo@synced': false } }));
     const r = stillLoaded();
     expect(Object.fromEntries(r.map((p) => [p.name, p.seen]))).toEqual({ 'small-business': 2, seo: 1 });
+    // A later rewrite of settings.json (grug update, the app) is no clock: same answer.
+    fs.writeFileSync(settings, fs.readFileSync(settings, 'utf8'));
+    fs.utimesSync(settings, new Date(Date.now() + 60e3), new Date(Date.now() + 60e3));
+    expect(stillLoaded().length).toBe(2);
     // Back on in settings: nothing to report.
     fs.writeFileSync(settings, JSON.stringify({ enabledPlugins: { 'small-business@synced': true } }));
     expect(stillLoaded()).toEqual([]);
