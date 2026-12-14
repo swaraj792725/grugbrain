@@ -2,6 +2,9 @@
 
 Grug keep list of what change. Newest on top. Each `## x.y.z` section becomes the GitHub Release notes.
 
+## 2.35.4
+- **Fix: `grug update` right after a release could still say "up to date".** GitHub caches the latest-release answer for up to a minute and its replicas lag. A forced check (`grug update`) now skips that cache and also asks the release page, taking the newer answer.
+
 ## 2.35.3
 - **Fix: `grug update` could leave the background service unloaded** (proxy down until the next login). `launchctl bootout` returns before launchd has removed the old job, so the immediate `bootstrap` failed. Install now waits for the old job to go and retries.
 
