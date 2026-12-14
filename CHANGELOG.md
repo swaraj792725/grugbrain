@@ -2,6 +2,9 @@
 
 Grug keep list of what change. Newest on top. Each `## x.y.z` section becomes the GitHub Release notes.
 
+## 2.35.3
+- **Fix: `grug update` could leave the background service unloaded** (proxy down until the next login). `launchctl bootout` returns before launchd has removed the old job, so the immediate `bootstrap` failed. Install now waits for the old job to go and retries.
+
 ## 2.35.2
 - **Fix: background memory upkeep piled up and took the proxy down.** A `grug maintain` run on a big history takes a minute or more, but the memory lock counted as stale after 60 s, so the next session end started a second run next to the live one. Both slowed down, more joined, and on one machine ~40 ran for up to 10 hours, each saving over the others (so the same ~3,200 sessions were re-ingested every time). The daemon also ran upkeep in-process, which kept the proxy from answering. Now a lock held by a live process is never broken (20 min last resort), hooks start upkeep only when none is running and the last finished over 10 min ago, and the daemon runs it in a child process.
 - `grug doctor`: when the daemon is alive but not answering, the fix line now names `kill <pid>` (the service restarts it) instead of `grug daemon &`, which only fails with "address already in use"; the suggestion no longer carries a shell `#` comment.
