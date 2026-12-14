@@ -90,6 +90,7 @@ Every installed skill send name + description to Claude **every reply**. Many pl
 
 - Dry run first, change nothing: `grug slim`. Do it: `grug slim --apply`. Put back: `grug slim --undo` (uninstall too).
 - A Claude data reset (or a hand edit) can wipe settings.json while grug still remembers what it slimmed. `grug doctor` checks the real settings and shows ❌ when grug's skill or plugin changes are gone; `grug doctor --fix` puts back only the missing ones (values you set yourself stay yours).
+- **The desktop app ignores `enabledPlugins: false` for plugins synced from your claude.ai account** (seen in Claude Code 2.1.345: plugins off in settings still listed in every session). `grug doctor` checks the transcripts and shows ❌ with the names when that happens; turn those off in the Claude app's plugin settings or on claude.ai instead.
 - Never touch built-in skills, skills you used, or overrides you set yourself. Skill used again later → next `--apply` give its description back.
 - Skills listed under 7 days wait (not enough evidence); `--include-new` skip the wait.
 
@@ -429,7 +430,8 @@ Grug push memory and map into context, but Claude decide what to do next. So gru
 - **Brief tells Claude**: check these notes and the map before re-exploring.
 - **Adoption count** in `grug dash`: did Claude use grug tools, or just Read/Grep? Were hints followed?
 - **New task + big context?** Grug tell you (not Claude): `/clear` now. Same work? Ignore.
-- **`grug context`**: what fills this session: your messages, Claude text, tool results per tool, images, and the biggest items. The size alert names top consumers too.
+- **`grug context`**: what fills this session: your messages, Claude text, tool results per tool, images, and the biggest items. The size alert names top consumers too. Then what every reply carries before any work (first reply after the last compaction or at start): tool definitions, deferred tool names per connector, skill listing per plugin, skills re-added whole, MCP instructions, agents, CLAUDE.md, hook context, summary; with fixes. `grug doctor` shows the short version.
+- **Pricier model notice**: once per session, when the chat runs on a model priced above Opus 5.5 (Fable: 2.5x per token), grug tells you (toast in the app, message in the terminal) what one reply costs at the current context and against Opus. `modelAlert.enabled`.
 
 ```bash
 grug context                                   # what is filling the current session

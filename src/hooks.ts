@@ -28,6 +28,7 @@ import { isCodeProject, refreshGraphSoon, sessionCodeMap } from './graph.js';
 import { scanFacts } from './facts.js';
 import { archiveSession } from './archive.js';
 import { imageAlert, mediaPostTool, mediaPreTool } from './mediaguard.js';
+import { modelNotice } from './modelnotice.js';
 import { navPreTool } from './navhint.js';
 import { scoreAdoption } from './adoption.js';
 import { analyzeTranscript, topConsumers } from './ctxbreak.js';
@@ -167,6 +168,8 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
           contextAlert(cfg, sid, cwd, input.transcript_path, now),
           idleAlert(cfg, sid, cwd, input.transcript_path, now),
           imageAlert(cfg, sid, input.transcript_path ? contextSize(input.transcript_path).model : '', now),
+          // The app hides hook systemMessages: there the grug-live toast (appStatus) carries it instead.
+          process.env.CLAUDE_CODE_ENTRYPOINT !== 'claude-desktop' && input.transcript_path ? modelAlertFor(cfg, sid, input.transcript_path, now) : undefined,
           taskShiftNotice(cfg, sid, cwd, input.transcript_path, prompt, priorEvents, now)
         ]
           .filter(Boolean)
@@ -627,6 +630,12 @@ function taskShiftNotice(cfg: ReturnType<typeof loadConfig>, sid: string, cwd: s
  * context at 1.25-2x the input price instead of reading it at 0.1x. If the user is switching tasks,
  * /clear plus grug's handoff (saved right here so it is ready) avoids that bill. Never sent to Claude.
  */
+function modelAlertFor(cfg: ReturnType<typeof loadConfig>, sid: string, transcript: string, now: number): string | undefined {
+  const cs = contextSize(transcript);
+  const n = modelNotice(cfg, sid, cs.model, cs.tokens, now);
+  return n ? `🪨 grugbrain: ${n}` : undefined;
+}
+
 function idleAlert(cfg: ReturnType<typeof loadConfig>, sid: string, cwd: string, transcript: string | undefined, now: number): string | undefined {
   if (!cfg.idleAlert.enabled || !transcript) return undefined;
   const c = contextSize(transcript);

@@ -175,8 +175,30 @@ async function main() {
           const lost = (n: number, what: string) => `❌ ${what}: ${n} change(s) grug made are missing from ${settingsFile()} (reset or edited)\n   → put them back: grug doctor --fix`;
           if (sc.missingSkills.length) console.log(lost(sc.missingSkills.length, 'skill list slimming lost'));
           else console.log(sc.skills ? `✅ skill list slimmed: ${sc.skills} unused plugin skill(s) listed by name only (grug slim --undo to restore)` : `ℹ️  skill list not slimmed: \`grug slim\` shows which unused plugin skills could be listed by name only`);
+          // Off in settings is not proof: the desktop app (2.1.345) still loads plugins synced from claude.ai. Ask the transcripts.
+          const ignored = (await import('./pluginslim.js')).stillLoaded();
+          if (ignored.length)
+            console.log(
+              `❌ plugins off in settings but still loaded: ${ignored.map((p) => p.name).join(', ')} (seen in ${Math.max(...ignored.map((p) => p.seen))} session(s) of the last 3 days)\n` +
+                `   the app ignores the settings switch for plugins it syncs from your account: turn them off in the Claude app (Settings > plugins) or on claude.ai`
+            );
           if (sc.missingPlugins.length) console.log(lost(sc.missingPlugins.length, `unused plugins back on (${sc.missingPlugins.join(', ')})`));
-          else console.log(sc.plugins.length ? `✅ unused plugins off: ${sc.plugins.join(', ')} (grug slim --plugins --undo to restore)` : `ℹ️  no plugins turned off: \`grug slim --plugins\` shows which installed plugins were never used`);
+          else if (!ignored.length) console.log(sc.plugins.length ? `✅ unused plugins off: ${sc.plugins.join(', ')} (grug slim --plugins --undo to restore)` : `ℹ️  no plugins turned off: \`grug slim --plugins\` shows which installed plugins were never used`);
+        }
+      }
+      {
+        // What every reply carries before any work: listings and re-added skills after the last compaction.
+        const { latestTranscript } = await import('./ctxbreak.js');
+        const t = latestTranscript(process.cwd()) || latestTranscript();
+        const { baggage, baggageFixes } = await import('./baggage.js');
+        const b = t ? baggage(t) : null;
+        if (b) {
+          const k = (n: number) => `${(n / 1000).toFixed(1)}k`;
+          const big = [...b.parts].sort((x, y) => y.tokens - x.tokens).slice(0, 3).map((p) => `${p.label} ${k(p.tokens)}`).join(', ');
+          const fixes = baggageFixes(b);
+          console.log(`${fixes.length ? 'ℹ️ ' : '✅'} start of context (${path.basename(path.dirname(t!)).replace(/^-Users-[^-]+-/, '')}): ${k(b.total)} on the first reply after ${b.after === 'compaction' ? 'compaction' : 'start'}; listings ${k(b.listed)} (${big})`);
+          for (const f of fixes) console.log(`   → ${f}`);
+          if (fixes.length) console.log('   details: grug context');
         }
       }
       {
@@ -472,7 +494,15 @@ async function main() {
         console.log('\nbiggest single items:');
         for (const x of b.biggest) console.log(`  ${k(x.tokens).padStart(7)}  ${x.label}`);
       }
+      const { baggage, baggageLines, baggageFixes } = await import('./baggage.js');
+      const bg = baggage(target);
+      if (bg) {
+        console.log('\nwhat every reply carries before any work (' + (bg.after === 'compaction' ? 'right after the last compaction' : 'at session start') + '):');
+        for (const l of baggageLines(bg)) console.log(`  ${l}`);
+      }
+      const fixes = bg ? baggageFixes(bg) : [];
       console.log('\nfix: /clear between tasks; grug trims big command output and skips repeat reads/screenshots.');
+      for (const f of fixes) console.log(`     ${f}`);
       break;
     }
 
