@@ -82,23 +82,35 @@ function latestTagViaWeb(timeoutMs = 6000): Promise<string> {
   });
 }
 
-async function latestRelease(): Promise<{ tag: string; url: string; tarball?: string }> {
+async function latestRelease(fresh = false): Promise<{ tag: string; url: string; tarball?: string }> {
   try {
-    const rel = await getJson(`https://api.github.com/repos/${REPO}/releases/latest`);
+    // GitHub's edge caches /releases/latest for up to 60 s per URL, and replicas lag: twice a `grug update` run right
+    // after a release still saw the previous one (2026-12-14). A one-off query string skips the edge cache, and the
+    // web redirect is a second opinion; the newer of the two wins.
+    const rel = await getJson(`https://api.github.com/repos/${REPO}/releases/latest${fresh ? `?t=${Date.now()}` : ''}`);
     if (!rel.tag_name) throw new Error('no releases found');
     const asset = (rel.assets || []).find((a: any) => /\.tgz$/.test(a.name));
-    return { tag: rel.tag_name, url: rel.html_url, tarball: asset?.browser_download_url };
+    const api = { tag: rel.tag_name as string, url: rel.html_url as string, tarball: asset?.browser_download_url as string | undefined };
+    if (fresh) {
+      const web = await latestTagViaWeb().catch(() => '');
+      if (web && compareVersions(web, api.tag) > 0) return webRelease(web);
+    }
+    return api;
   } catch (apiErr) {
     const tag = await latestTagViaWeb().catch(() => {
       throw apiErr;
     });
-    const v = tag.replace(/^v/, '');
-    return {
-      tag,
-      url: `https://github.com/${REPO}/releases/tag/${tag}`,
-      tarball: `https://github.com/${REPO}/releases/download/${tag}/grugbrain-${v}.tgz`
-    };
+    return webRelease(tag);
   }
+}
+
+function webRelease(tag: string): { tag: string; url: string; tarball: string } {
+  const v = tag.replace(/^v/, '');
+  return {
+    tag,
+    url: `https://github.com/${REPO}/releases/tag/${tag}`,
+    tarball: `https://github.com/${REPO}/releases/download/${tag}/grugbrain-${v}.tgz`
+  };
 }
 
 export async function checkForUpdate(force = false): Promise<UpdateInfo> {
@@ -107,7 +119,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
   const stale = !!cached?.latest && compareVersions(cached.latest, VERSION) < 0;
   if (!force && cached && !stale && Date.now() - cached.checkedAt < DAY) return cached;
   try {
-    const rel = await latestRelease();
+    const rel = await latestRelease(force);
     const tag = rel.tag;
     const latest = tag.replace(/^v/, '');
     const info: UpdateInfo = {
