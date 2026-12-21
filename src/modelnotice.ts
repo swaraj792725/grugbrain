@@ -38,3 +38,38 @@ export function modelNotice(cfg: GrugConfig, sid: string, model: string, tokens:
     `/model opus for routine work`
   );
 }
+
+/** Numbers the compaction notice quotes (from floor.ts autoWindowModel: this machine's last 14 days). */
+export interface CompactFigures {
+  /** Average context right after a compaction. */
+  base: number;
+  /** Average first-reply context of a new chat. */
+  fresh: number;
+  /** One compaction in input-token units (cache re-write + summary call). */
+  compactUnits: number;
+}
+
+/**
+ * A chat that keeps compacting restarts each time far above a new chat: Claude Code keeps the recent messages
+ * (a ~55-60k "preserved segment") on top of the fixed tools/skills baggage. Measured 2026-12-21 over 14 days:
+ * first reply after a compaction 116k median vs 36k for a new chat; 94% of replies were in already-compacted chats,
+ * some compacted 100-349 times. Hooks cannot start a new chat, so the user is told (never the model):
+ * at `after` compactions, then x3, x9 ... Marks it shown. undefined when off, too few compactions or no figures.
+ */
+export function compactNotice(cfg: GrugConfig, sid: string, model: string, now: number, figures: CompactFigures | null): string | undefined {
+  const after = Math.max(1, cfg.compactAlert?.after || 4);
+  if (!cfg.compactAlert?.enabled || !sid || !figures || !figures.fresh || figures.base - figures.fresh < 20000) return undefined;
+  const events = readBuffer(sid);
+  const compactions = events.filter((e) => e.t === 'compact').length;
+  const shown = events.filter((e) => e.t === 'nudge' && e.k === 'compact').length;
+  if (compactions < after * 3 ** shown) return undefined;
+  appendBuffer(sid, { t: 'nudge', ts: now, k: 'compact' });
+  const usd = priceFor(model || REFERENCE_MODEL).input / 1e6;
+  const k = (n: number) => `${Math.round(n / 1000)}k`;
+  const perReply = 0.1 * (figures.base - figures.fresh) * usd;
+  return (
+    `this chat has compacted ${compactions} times. Each time it restarts at ~${k(figures.base)} context (recent messages are kept); ` +
+    `a new chat starts at ~${k(figures.fresh)}. For the next task, a new chat saves ~$${(figures.compactUnits * usd).toFixed(2)} a compaction ` +
+    `and ~$${perReply.toFixed(2)} a reply until then (estimate from your last 14 days); grug hands the work over`
+  );
+}

@@ -3833,6 +3833,43 @@ describe('auto-compact window guard (start floor)', () => {
     expect(effectiveWindow(cfg).window).toBe(260000); // falls back to the set window
   });
 
+  it('a chat that keeps compacting gets a user-only notice with the measured restart vs a new chat', async () => {
+    const { updateFloor, autoWindowModel, compactFigures } = await import('../src/floor.js');
+    const { compactNotice } = await import('../src/modelnotice.js');
+    const now = Date.now();
+    sawtooth('/work/app', 'a.jsonl', 227000, 5, now - 3 * DAY); // starts and restarts at 80k
+    for (const n of ['f1', 'f2', 'f3']) writeTranscript('/work/app', `${n}.jsonl`, [reply('m1', 36000)]);
+    updateFloor();
+    const m = autoWindowModel()!;
+    expect(m.base).toBe(80000);
+    expect(m.fresh).toBeCloseTo((80000 + 3 * 36000) / 4, -2); // the sawtooth's own first reply is a fresh start too
+    const fig = compactFigures(now + 120000)!;
+    expect(fig.fresh).toBe(m.fresh);
+
+    const cfg = loadConfig();
+    const figures = { base: 116000, fresh: 36000, compactUnits: 230000 };
+    const sid = 'compacty';
+    const compact = () => appendBuffer(sid, { t: 'compact', ts: Date.now() });
+    for (let i = 0; i < 3; i++) compact();
+    expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toBeUndefined(); // 3 < 4
+    compact();
+    const n = compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)!;
+    expect(n).toContain('compacted 4 times');
+    expect(n).toContain('~116k');
+    expect(n).toContain('~36k');
+    expect(n).toContain('$0.92 a compaction'); // 230k units x $4/M
+    expect(n).toContain('$0.03 a reply');
+    expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toBeUndefined(); // shown; next at 12
+    for (let i = 0; i < 8; i++) compact();
+    expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toContain('compacted 12 times');
+    // No figures, no fresh data, or a restart close to a new chat: nothing to say.
+    expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), null)).toBeUndefined();
+    for (let i = 0; i < 5; i++) appendBuffer('other', { t: 'compact', ts: Date.now() });
+    expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), { ...figures, fresh: 0 })).toBeUndefined();
+    expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), { ...figures, fresh: 100000 })).toBeUndefined();
+    expect(compactNotice({ ...cfg, compactAlert: { enabled: false, after: 4 } }, 'other', 'claude-opus-5-5', Date.now(), figures)).toBeUndefined();
+  });
+
   it('a first look at a big transcript starts mid-session and takes no start sample from it', async () => {
     const { updateFloor, projectFloors } = await import('../src/floor.js');
     const pad = JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'x'.repeat(1024 * 1024) } });
@@ -4726,5 +4763,104 @@ describe('memory upkeep does not pile up', () => {
     fs.rmSync(f);
     ingestPending(db);
     expect(db.ingested[id]).toBeUndefined();
+  });
+
+  it('throwaway temp-folder sessions get no injected context and leave nothing in memory', async () => {
+    const { ingestPending, consolidate } = await import('../src/memory/store.js');
+    const { throwaway } = await import('../src/throwaway.js');
+    const cfg = defaultConfig();
+    const proj = '/Users/nobody-grug/code/realproj'; // outside the temp folder (tmp itself is in it)
+    const engine = path.join(os.tmpdir(), 'prajna-engine-x1');
+    // auto: a sandboxed GRUG_HOME (tests, benches) keeps temp folders working; skip / keep are explicit.
+    expect(throwaway(cfg, engine)).toBe(false);
+    cfg.memory.tempDirs = 'skip';
+    expect(throwaway(cfg, engine)).toBe(true);
+    expect(throwaway(cfg, '/Users/someone/code/app')).toBe(false);
+    cfg.memory.tempDirs = 'keep';
+    expect(throwaway(cfg, engine)).toBe(false);
+
+    const c = loadConfig();
+    c.memory.tempDirs = 'skip';
+    saveConfig(c);
+    const start = await runHook('session-start', { session_id: 'tossed-1', cwd: engine, source: 'startup' } as any);
+    expect(start).toBeNull();
+    expect(await runHook('user-prompt', { session_id: 'tossed-1', cwd: engine, prompt: 'Routine round: look at the open tasks and pick one' } as any)).toBeNull();
+    expect(await runHook('subagent-start', { session_id: 'tossed-1', cwd: engine, agent_type: 'Explore' } as any)).toBeNull();
+
+    // Memory: a temp-folder buffer is not ingested and goes once a day old; an old temp project is dropped whole.
+    fs.mkdirSync(paths.sessions(), { recursive: true });
+    const put = (id: string, cwd: string, ageDays: number) => {
+      const f = path.join(paths.sessions(), id + '.jsonl');
+      const ts = Date.now() - ageDays * DAY;
+      fs.writeFileSync(f, [{ t: 'start', ts, cwd }, { t: 'prompt', ts, text: 'fix the parser bug in the lexer' }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+      fs.utimesSync(f, new Date(ts), new Date(ts));
+      return f;
+    };
+    const fresh = put('tossed-2', engine, 0.1);
+    const old = put('tossed-3', engine, 2);
+    put('real-1', proj, 0.1);
+    const skipCwd = (d: string) => throwaway(c, d);
+    const db: any = { version: 1, nodes: {}, edges: {} };
+    expect(ingestPending(db, 0, { skipCwd })).toBe(1);
+    expect(Object.values(db.nodes).some((n: any) => n.data?.path === engine)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(old)).toBe(false);
+    // Read once: an unchanged buffer is not read again, and a day later it is gone.
+    expect(ingestPending(db, 0, { skipCwd })).toBe(0);
+    const later = new Date(Date.now() - 2 * DAY);
+    fs.utimesSync(fresh, later, later);
+    db.ingested['tossed-2'] = later.getTime();
+    ingestPending(db, 0, { skipCwd });
+    expect(fs.existsSync(fresh)).toBe(false);
+    // A temp project remembered by an older grug is dropped with its nodes.
+    const db2: any = { version: 1, nodes: {}, edges: {} };
+    put('tossed-4', engine, 0.1);
+    ingestPending(db2);
+    expect(Object.values(db2.nodes).some((n: any) => n.type === 'project' && n.data?.path === engine)).toBe(true);
+    const rep = consolidate(db2, c.memory, Date.now(), skipCwd);
+    expect(rep.pruned).toBeGreaterThan(0);
+    expect(Object.values(db2.nodes).some((n: any) => n.data?.path === engine || String(n.project).startsWith('prajna-engine'))).toBe(false);
+    expect(Object.values(db2.nodes).some((n: any) => n.type === 'project' && n.data?.path === proj)).toBe(true);
+    c.memory.tempDirs = 'auto';
+    saveConfig(c);
+  });
+
+  it('read buffers of long-over sessions are deleted; a run with nothing new skips the heavy pass', async () => {
+    const { ingestPending } = await import('../src/memory/store.js');
+    const { maintain } = await import('../src/memory/maintain.js');
+    fs.mkdirSync(paths.sessions(), { recursive: true });
+    const f = path.join(paths.sessions(), 'over-1.jsonl');
+    const ts = Date.now() - 30 * DAY;
+    fs.writeFileSync(f, [{ t: 'start', ts, cwd: path.join(tmp, 'p') }, { t: 'prompt', ts, text: 'add a retry to the uploader' }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    fs.utimesSync(f, new Date(ts), new Date(ts));
+    const db: any = { version: 1, nodes: {}, edges: {} };
+    expect(ingestPending(db, 0, { keepDays: 21 })).toBe(1);
+    expect(fs.existsSync(f)).toBe(true); // read this run; deleted on a later one
+    ingestPending(db, 0, { keepDays: 21 });
+    expect(fs.existsSync(f)).toBe(false);
+    expect(db.ingested['over-1']).toBeUndefined();
+
+    fs.rmSync(path.join(paths.home(), 'maintain-full'), { force: true });
+    const first = maintain();
+    expect(first?.skipped).toBeUndefined();
+    const second = maintain();
+    expect(second?.skipped).toBe(true);
+    expect(maintain({ force: true })?.skipped).toBeUndefined();
+  });
+
+  it('the vault is not rewritten when nothing changed', () => {
+    const db: any = { version: 1, nodes: {}, edges: {} };
+    const now = Date.now() - 3 * DAY;
+    db.nodes['project:p~1'] = { id: 'project:p~1', type: 'project', label: 'p', project: 'p~1', weight: 1, touches: 0, created: now, updated: now, data: { path: '/x/p' } };
+    db.nodes['topic:p~1:lexer'] = { id: 'topic:p~1:lexer', type: 'topic', label: 'lexer', project: 'p~1', weight: 1, touches: 2, created: now, updated: now };
+    db.edges['project:p~1|topic:p~1:lexer'] = { a: 'project:p~1', b: 'topic:p~1:lexer', w: 1 };
+    const dir = path.join(tmp, 'vault-stable');
+    exportVault(db, dir, 14);
+    const note = path.join(dir, 'grugbrain', 'p', 'topics');
+    const file = path.join(note, fs.readdirSync(note)[0]);
+    const back = new Date(Math.floor(Date.now() / 1000) * 1000 - 60e3);
+    fs.utimesSync(file, back, back);
+    exportVault(db, dir, 14); // a later run: the score decayed, the note did not change
+    expect(Math.round(fs.statSync(file).mtimeMs)).toBe(back.getTime());
   });
 });

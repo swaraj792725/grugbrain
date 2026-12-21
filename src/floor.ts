@@ -28,9 +28,10 @@ export const COMPACT_BELOW = 33000;
 const DAY = 86400000;
 
 /** Per-day sums for the auto window: [replies, growth steps, growth tokens, compactions, context after compaction,
- * cache write after compaction, summary chars, 1h-tier write tokens, 5m-tier write tokens]. */
+ * cache write after compaction, summary chars, 1h-tier write tokens, 5m-tier write tokens, fresh session starts,
+ * context of a fresh session's first reply]. Older days have 9 slots (read missing ones as 0). */
 type Agg = number[];
-const AGG_LEN = 9;
+const AGG_LEN = 11;
 
 interface FileState {
   offset: number;
@@ -189,6 +190,10 @@ function scanFile(db: FloorDb, file: string): void {
         a[1]++;
         a[2] += Math.max(0, ctx - st.last);
       }
+      if (st.pending && !st.post) {
+        a[9] = (a[9] || 0) + 1;
+        a[10] = (a[10] || 0) + ctx;
+      }
       if (st.post) {
         a[4] += ctx;
         a[5] += u.cache_creation_input_tokens || 0;
@@ -280,6 +285,8 @@ export interface AutoWindow {
   best: number;
   /** Average context right after a compaction (the bottom of the sawtooth). */
   base: number;
+  /** Average first-reply context of a new session (0 when fewer than 3 seen). Measured 2026-12-21: 36k vs base 116k. */
+  fresh: number;
   /** Average context growth per main-chain reply. */
   growth: number;
   /** One compaction in input-token units: cache re-write after it + the summary call (reads the context, writes the summary). */
@@ -316,7 +323,7 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
     for (const [d, a] of Object.entries(f.agg || {})) if (Number(d) >= from) for (let i = 0; i < AGG_LEN; i++) sum[i] += a[i] || 0;
     if (f.model && f.at > modelAt) [model, modelAt] = [f.model, f.at];
   }
-  const [replies, steps, grow, compactions, afterCtx, rewrite, summaryChars, w1h, w5m] = sum;
+  const [replies, steps, grow, compactions, afterCtx, rewrite, summaryChars, w1h, w5m, starts, startCtx] = sum;
   if (compactions < MIN_COMPACTIONS || steps < MIN_STEPS || !grow) return null;
   const base = afterCtx / compactions;
   const growth = grow / steps;
@@ -335,6 +342,7 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
   return {
     best,
     base,
+    fresh: starts >= 3 ? startCtx / starts : 0,
     growth,
     compactUnits: fixed + CACHE_READ_MULT * (best - COMPACT_BELOW),
     replies,
@@ -344,6 +352,21 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
     unitsPerReply,
     inputUsd: price.input / 1e6
   };
+}
+
+/** Figures for the compaction notice; null without enough data. Cached per process (floor.json is ~170 KB). */
+let figuresCache: { at: number; v: { base: number; fresh: number; compactUnits: number } | null } | undefined;
+export function compactFigures(now = Date.now()): { base: number; fresh: number; compactUnits: number } | null {
+  if (figuresCache && now - figuresCache.at < 60000) return figuresCache.v;
+  let v: { base: number; fresh: number; compactUnits: number } | null = null;
+  try {
+    const am = autoWindowModel(loadDb(), now);
+    if (am) v = { base: am.base, fresh: am.fresh, compactUnits: am.compactUnits };
+  } catch {
+    /* no data */
+  }
+  figuresCache = { at: now, v };
+  return v;
 }
 
 /**
