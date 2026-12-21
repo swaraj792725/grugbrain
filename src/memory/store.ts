@@ -41,6 +41,9 @@ export interface MemoryDB {
   version: 1;
   nodes: Record<string, MemNode>;
   edges: Record<string, MemEdge>;
+  /** Session id -> the buffer's mtime when it was last read. Kept apart from the nodes: consolidate prunes old session nodes,
+   * and judging "already read" by the node made every run re-read thousands of sessions (2026-12-21). */
+  ingested?: Record<string, number>;
 }
 
 export type BufferEvent =
@@ -531,18 +534,23 @@ export function ingestPending(db: MemoryDB, quietMs = 0): number {
     return 0;
   }
   const now = Date.now();
+  const ledger = (db.ingested ||= {});
+  const present = new Set<string>();
   for (const f of files) {
     const id = f.replace(/\.jsonl$/, '');
+    present.add(id);
     let mtime = 0;
     try {
       mtime = fs.statSync(path.join(paths.sessions(), f)).mtimeMs;
     } catch {
       continue;
     }
-    if (now - mtime < quietMs) continue;
+    if (quietMs && now - mtime < quietMs) continue; // (mtime can be a fraction of a ms ahead of Date.now())
     const node = db.nodes[`session:${id}`];
-    if (node && (node.data?.ingestedAt || 0) >= mtime) continue;
-    if (ingestSession(db, id)) n++;
+    if (Math.max(ledger[id] || 0, node?.data?.ingestedAt || 0) >= mtime) continue;
+    const ok = ingestSession(db, id);
+    ledger[id] = mtime;
+    if (ok) n++;
     else if (now - mtime > 7 * DAY) {
       try {
         fs.unlinkSync(path.join(paths.sessions(), f));
@@ -551,6 +559,7 @@ export function ingestPending(db: MemoryDB, quietMs = 0): number {
       }
     }
   }
+  for (const id of Object.keys(ledger)) if (!present.has(id)) delete ledger[id];
   return n;
 }
 

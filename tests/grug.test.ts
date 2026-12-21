@@ -4696,5 +4696,35 @@ describe('memory upkeep does not pile up', () => {
     fs.writeFileSync(path.join(paths.home(), 'maintain-last'), '1');
     expect(maintainDue()).toBe(false);
     expect(maintainDue(10 * 60e3, Date.now() + 11 * 60e3)).toBe(true);
+    // A live holder 2 hours in still holds it; a run never removes a lock that is not its own.
+    fs.writeFileSync(lock, String(process.ppid));
+    const twoH = new Date(Date.now() - 2 * 3600e3);
+    fs.utimesSync(lock, twoH, twoH);
+    expect(memoryLockHeld()).toBe(true);
+    fs.rmSync(lock);
+    expect(withMemoryLock(() => fs.writeFileSync(lock, '424242'))).toBeUndefined();
+    expect(fs.readFileSync(lock, 'utf8')).toBe('424242');
+    fs.rmSync(lock);
+  });
+
+  it('a session whose node was pruned is not read again', async () => {
+    const { ingestPending } = await import('../src/memory/store.js');
+    fs.mkdirSync(paths.sessions(), { recursive: true });
+    const id = 'pruned-sess';
+    const f = path.join(paths.sessions(), id + '.jsonl');
+    fs.writeFileSync(f, JSON.stringify({ t: 'start', ts: Date.now() - 3 * 86400e3, cwd: '/tmp/x' }) + '\n' + JSON.stringify({ t: 'prompt', ts: Date.now() - 3 * 86400e3, text: 'fix the login bug' }) + '\n');
+    const old = new Date(Date.now() - 3 * 86400e3);
+    fs.utimesSync(f, old, old);
+    const db: any = { version: 1, nodes: {}, edges: {} };
+    expect(ingestPending(db)).toBe(1);
+    for (const k of Object.keys(db.nodes)) if (k.startsWith('session:')) delete db.nodes[k];
+    expect(ingestPending(db)).toBe(0);
+    // Appended to later: read again.
+    fs.appendFileSync(f, JSON.stringify({ t: 'prompt', ts: Date.now(), text: 'and the logout one' }) + '\n');
+    expect(ingestPending(db)).toBe(1);
+    // File gone: its ledger entry goes too.
+    fs.rmSync(f);
+    ingestPending(db);
+    expect(db.ingested[id]).toBeUndefined();
   });
 });

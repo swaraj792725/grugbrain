@@ -14,8 +14,9 @@ import { exportVault } from './vault.js';
 
 // A maintain run on a big history takes a minute or more. Breaking the lock on age alone (it was 60 s) let a second run
 // start next to a live one; both slowed down, more broke in, and ~40 piled up for hours, each saving over the others
-// (2026-12-14). A lock is stale only when its holder is gone, or after LOCK_MAX_MS as a last resort.
-const LOCK_MAX_MS = 20 * 60 * 1000;
+// (2026-12-14). A lock is stale only when its holder is gone, or after LOCK_MAX_MS as a last resort. 20 min was still
+// too short for a slow run: 18 copies piled up again (2026-12-21), each ~550 MB.
+const LOCK_MAX_MS = 3 * 60 * 60 * 1000;
 const lockFile = () => path.join(paths.home(), 'memory.lock');
 const lastFile = () => path.join(paths.home(), 'maintain-last');
 
@@ -65,8 +66,9 @@ export function withMemoryLock<T>(fn: () => T): T | null {
       try {
         return fn();
       } finally {
+        // Only remove our own lock: if it was broken meanwhile, the file now belongs to another run.
         try {
-          fs.unlinkSync(lock);
+          if (parseInt(fs.readFileSync(lock, 'utf8'), 10) === process.pid) fs.unlinkSync(lock);
         } catch {
           /* ignore */
         }
