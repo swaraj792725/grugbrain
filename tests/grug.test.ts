@@ -279,6 +279,18 @@ describe('memory', () => {
     expect(readBuffer('old0')).toHaveLength(0);
   });
 
+  it('recall reads folded digests (their prompts is a count, not a list)', () => {
+    const db: MemoryDB = { version: 1, nodes: {}, edges: {} };
+    const old = Date.now() - 40 * DAY;
+    for (let i = 0; i < 30; i++) {
+      seedSession(`dg${i}`, old + i * 1000, `task number ${i} on payments`);
+      ingestSession(db, `dg${i}`);
+    }
+    consolidate(db, defaultConfig().memory);
+    expect(Object.values(db.nodes).some((n) => n.type === 'digest' && typeof n.data?.prompts === 'number')).toBe(true);
+    expect(() => recall(db, projectKey(cwd), 'payments task', 150, 14)).not.toThrow();
+  });
+
   it('caps nodes per project and merges similar notes', () => {
     const db: MemoryDB = { version: 1, nodes: {}, edges: {} };
     const p = projectKey(cwd);
