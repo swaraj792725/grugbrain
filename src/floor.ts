@@ -51,7 +51,14 @@ interface FileState {
   post?: boolean;
   model?: string;
   agg?: Record<string, Agg>;
+  /** Where the session runs (transcript `entrypoint`: claude-desktop, cli, sdk-cli, ...). */
+  ep?: string;
+  /** Scanner version: an older one is read again from the start. */
+  sv?: number;
 }
+
+/** 2: fresh starts leave out `claude -p` / SDK sessions (their small start, ~36k, hid the app's ~81k). */
+const SCAN_VERSION = 2;
 
 interface FloorDb {
   files: Record<string, FileState>;
@@ -120,7 +127,8 @@ function scanFile(db: FloorDb, file: string): void {
   }
   const st: FileState = db.files[file] || { offset: 0, pending: true, project: '', at: 0, samples: [], thrash: [] };
   // Rewritten, or scanned by a grug before the auto-window stats (v2.30): read it again from the start.
-  if (size < st.offset || !st.agg) Object.assign(st, { offset: 0, pending: true, samples: [], thrash: [], full: [], last: 0, post: false, agg: {} });
+  if (size < st.offset || !st.agg || st.sv !== SCAN_VERSION)
+    Object.assign(st, { offset: 0, pending: true, samples: [], thrash: [], full: [], last: 0, post: false, agg: {}, ep: undefined, sv: SCAN_VERSION });
   db.files[file] = st;
   if (size === st.offset) return;
   // A first look at a big old transcript: its tail is enough (recent compactions are what matter).
@@ -153,6 +161,7 @@ function scanFile(db: FloorDb, file: string): void {
       continue;
     }
     if (!st.project && typeof e?.cwd === 'string') st.project = path.basename(e.cwd);
+    if (!st.ep && typeof e?.entrypoint === 'string') st.ep = e.entrypoint;
     const ts = Date.parse(e?.timestamp) || Date.now();
     const day = String(Math.floor(ts / DAY));
     const agg = () => ((st.agg ||= {})[day] ||= new Array(AGG_LEN).fill(0));
@@ -190,7 +199,8 @@ function scanFile(db: FloorDb, file: string): void {
         a[1]++;
         a[2] += Math.max(0, ctx - st.last);
       }
-      if (st.pending && !st.post) {
+      // a fresh chat's start, compared with the chat after a compaction: only where people chat (not `claude -p`)
+      if (st.pending && !st.post && !(st.ep || '').startsWith('sdk')) {
         a[9] = (a[9] || 0) + 1;
         a[10] = (a[10] || 0) + ctx;
       }
@@ -285,7 +295,7 @@ export interface AutoWindow {
   best: number;
   /** Average context right after a compaction (the bottom of the sawtooth). */
   base: number;
-  /** Average first-reply context of a new session (0 when fewer than 3 seen). Measured 2026-12-21: 36k vs base 116k. */
+  /** Average first-reply context of a new session (0 when fewer than 3 seen). Measured 2026-12-22 (app chats only): 64k vs base 116k. */
   fresh: number;
   /** Average context growth per main-chain reply. */
   growth: number;

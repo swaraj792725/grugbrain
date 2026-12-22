@@ -460,6 +460,16 @@ async function main() {
       process.exit(0);
     }
 
+    case 'app-slim': {
+      try {
+        const { appSlim } = await import('./appslim.js');
+        process.stdout.write(JSON.stringify(appSlim()));
+      } catch {
+        process.stdout.write('{"plugins":[],"skills":[]}');
+      }
+      process.exit(0);
+    }
+
     case 'app-status': {
       try {
         const { appStatus } = await import('./statusline.js');

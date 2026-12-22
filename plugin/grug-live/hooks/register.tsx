@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { Status } from '../types'
+import { offTool, slimText, type Slim } from './slim.ts'
 
 /** The numbers and grug's scene; the band above the prompt reads it, so a write redraws grug's stage. */
 const statusAtom = atom({ plugin: 'grug-live', key: 'status' } as const, {})
@@ -108,6 +109,30 @@ async function refresh($: any) {
   }
 }
 
+/** What grug's slim turned off (`grug app-slim`), read once per load: the app ignores those settings, so the
+ *  tool pool and the listings are trimmed here. Nothing (grug missing, slow, off) = change nothing. */
+let slimP: Promise<Slim> | null = null
+function loadSlim($: any): Promise<Slim> {
+  return (slimP ??= (async () => {
+    try {
+      if (!argv) argv = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`)).argv
+      const r = await $.process.run([...argv!.slice(0, -1), 'app-slim'], { timeoutMs: 6000 })
+      const j = r.exitCode === 0 ? JSON.parse(r.stdout || '{}') : {}
+      const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+      return { plugins: list(j.plugins), skills: list(j.skills) }
+    } catch {
+      return { plugins: [], skills: [] }
+    }
+  })())
+}
+
+async function slimHook($: any, e: any, next: any) {
+  const r = await next(e)
+  if (typeof r?.text !== 'string') return r
+  const text = slimText(r.text, await loadSlim($))
+  return text === r.text ? r : { ...r, text }
+}
+
 /** Claude chat <-> this Code session (grug's MCP server in the chat writes the mailbox, see src/bridge.ts).
  *  A message for this session starts a turn of its own once the session is idle; the Stop hook sends that turn's
  *  final reply back. Delivered only when idle, so the reply that goes back is the one that answers it. */
@@ -206,6 +231,23 @@ export const register: Register = on => {
     }
     return next(e)
   })
+
+  /** The off plugins' MCP tools leave the session (and with them their names in the deferred list). */
+  on('tool.list', async ($, e, next) => {
+    const listed = await next(e)
+    const all = listed.value
+    if (all === undefined) return listed
+    const { plugins } = await loadSlim($)
+    if (!plugins.length) return listed
+    const kept = all.filter((t: any) => !(t.mcp && offTool(t.name, plugins)))
+    return kept.length === all.length ? listed : { value: kept }
+  })
+
+  /** ... and their skills, agents, tool names and server instructions leave the listings the engine injects. */
+  on('prompt.attachment', { type: 'skill_listing' }, slimHook)
+  on('prompt.attachment', { type: 'agent_listing_delta' }, slimHook)
+  on('prompt.attachment', { type: 'deferred_tools_delta' }, slimHook)
+  on('prompt.attachment', { type: 'mcp_instructions_delta' }, slimHook)
 
   on('prompt.submit', ($, e, next) => {
     busy = true

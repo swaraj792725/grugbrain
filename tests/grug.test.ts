@@ -3851,6 +3851,9 @@ describe('auto-compact window guard (start floor)', () => {
     const now = Date.now();
     sawtooth('/work/app', 'a.jsonl', 227000, 5, now - 3 * DAY); // starts and restarts at 80k
     for (const n of ['f1', 'f2', 'f3']) writeTranscript('/work/app', `${n}.jsonl`, [reply('m1', 36000)]);
+    // `claude -p` runs start small (no chat, few tools): they are not what a new chat in the app costs
+    const sdk = (r: string) => r.replace('{', '{"entrypoint":"sdk-cli",');
+    for (const n of ['s1', 's2', 's3', 's4']) writeTranscript('/work/app', `${n}.jsonl`, [sdk(reply('m1', 20000))]);
     updateFloor();
     const m = autoWindowModel()!;
     expect(m.base).toBe(80000);
@@ -4874,5 +4877,56 @@ describe('memory upkeep does not pile up', () => {
     fs.utimesSync(file, back, back);
     exportVault(db, dir, 14); // a later run: the score decayed, the note did not change
     expect(Math.round(fs.statSync(file).mtimeMs)).toBe(back.getTime());
+  });
+});
+
+describe('app slim (grug-live enforces grug slim in the desktop app)', () => {
+  it('drops the off plugins from the tool pool and every listing, keeps the rest, cuts hidden skills to their names', async () => {
+    const { offTool, slimText } = await import('../plugin/grug-live/hooks/slim');
+    const slim = { plugins: ['small-business', 'data'], skills: ['anthropic-skills:docx'] };
+    expect(offTool('mcp__plugin_small-business_gmail__send_message', slim.plugins)).toBe(true);
+    expect(offTool('mcp__plugin_small-business-extra_x__y', slim.plugins)).toBe(false);
+    expect(offTool('mcp__grugbrain__recall', slim.plugins)).toBe(false);
+
+    const skills = [
+      'The following skills are available for use with the Skill tool:',
+      '',
+      '- grug-debug: Use when a bug shows up.',
+      '- small-business:ad-manager: The ads consultant',
+      '  that becomes an ads agent.',
+      '- data:analyze: Answer data questions.',
+      '- anthropic-skills:docx: Use this skill whenever the user wants Word documents.',
+      '- anthropic-skills:pdf: Use this skill for PDFs.'
+    ].join('\n');
+    expect(slimText(skills, slim)).toBe(
+      ['The following skills are available for use with the Skill tool:', '', '- grug-debug: Use when a bug shows up.', '- anthropic-skills:docx', '- anthropic-skills:pdf: Use this skill for PDFs.'].join('\n')
+    );
+
+    const deferred = ['<available-deferred-tools>', 'CronCreate', 'mcp__plugin_small-business_gmail__send_message', 'mcp__grugbrain__recall', '</available-deferred-tools>', 'The following MCP servers require authentication before their tools can be used:', 'plugin:data:amplitude, plugin:design:figma, plugin:small-business:notion, …and 16 more'].join('\n');
+    expect(slimText(deferred, slim)).toBe(['<available-deferred-tools>', 'CronCreate', 'mcp__grugbrain__recall', '</available-deferred-tools>', 'The following MCP servers require authentication before their tools can be used:', 'plugin:design:figma, …and 16 more'].join('\n'));
+
+    const mcp = ['# MCP Server Instructions', '', '## grugbrain', 'grugbrain saves tokens.', '', '## plugin:small-business:shopify', 'This server helps people.', '## Before a store exists', 'Suggest names.', '', '## dailybuz', 'Dailybuz is a business suite.'].join('\n');
+    expect(slimText(mcp, slim)).toBe(['# MCP Server Instructions', '', '## grugbrain', 'grugbrain saves tokens.', '', '## dailybuz', 'Dailybuz is a business suite.'].join('\n'));
+
+    const agents = ['- Explore: Read-only search agent.', '- data:analyst: Data agent.'].join('\n');
+    expect(slimText(agents, slim)).toBe('- Explore: Read-only search agent.');
+    expect(slimText(agents, { plugins: [], skills: [] })).toBe(agents);
+  });
+
+  it('lists only what grug turned off and settings still has off; the config switch and undo bring it back', async () => {
+    const { appSlim } = await import('../src/appslim.js');
+    const { saveSlimState } = await import('../src/slim.js');
+    expect(appSlim()).toEqual({ plugins: [], skills: [] });
+    const settings = path.join(tmp, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, JSON.stringify({
+      enabledPlugins: { 'small-business@synced': false, 'data@synced': true, 'mine@local': false },
+      skillOverrides: { 'anthropic-skills:docx': 'name-only', 'anthropic-skills:pdf': 'on', 'small-business:ad-manager': 'name-only' }
+    }));
+    saveSlimState({ plugins: { 'small-business@synced': null, 'data@synced': null }, hidden: ['anthropic-skills:docx', 'anthropic-skills:pdf', 'small-business:ad-manager'] });
+    // data is back on in settings, mine@local was the user's own switch: neither is grug's to hide
+    expect(appSlim()).toEqual({ plugins: ['small-business'], skills: ['anthropic-skills:docx'] });
+    process.env.GRUG_SET = 'appSlim.enabled=false';
+    expect(appSlim()).toEqual({ plugins: [], skills: [] });
   });
 });

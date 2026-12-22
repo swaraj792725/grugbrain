@@ -68,7 +68,7 @@ export function compactNotice(cfg: GrugConfig, sid: string, model: string, now: 
   const k = (n: number) => `${Math.round(n / 1000)}k`;
   const perReply = 0.1 * (figures.base - figures.fresh) * usd;
   return (
-    `this chat has compacted ${compactions} times. Each time it restarts at ~${k(figures.base)} context (recent messages are kept); ` +
+    `this chat has compacted ${compactions} times. Each time it restarts at ~${k(figures.base)} context (tool and skill listings, the summary and recent messages come back); ` +
     `a new chat starts at ~${k(figures.fresh)}. For the next task, a new chat saves ~$${(figures.compactUnits * usd).toFixed(2)} a compaction ` +
     `and ~$${perReply.toFixed(2)} a reply until then (estimate from your last 14 days); grug hands the work over`
   );

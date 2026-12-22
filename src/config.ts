@@ -133,6 +133,11 @@ export interface GrugConfig {
     enabled: boolean;
     after: number;
   };
+  /** In the desktop app, grug-live enforces grug's own `slim`: the app ignores `enabledPlugins: false` and
+   *  `skillOverrides` for plugins it syncs, so the plugin drops those plugins' tools and listing lines itself. */
+  appSlim: {
+    enabled: boolean;
+  };
   /** Let Claude Code compact on its own at this context size (0 = leave Claude Code's default). grug restores its handoff afterwards. */
   autoCompact: {
     windowTokens: number;
@@ -327,6 +332,9 @@ export function defaultConfig(): GrugConfig {
     compactAlert: {
       enabled: true,
       after: 4
+    },
+    appSlim: {
+      enabled: true
     },
     autoCompact: {
       windowTokens: 150000,
