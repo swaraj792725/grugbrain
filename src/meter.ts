@@ -45,14 +45,22 @@ function sameReply(q: RequestEvent, model: string, u: Usage, ts: number): boolea
   );
 }
 
-type ProxyRows = (since: number) => RequestEvent[];
+type ProxyRows = (since: number, until: number) => RequestEvent[];
 
-/** One read of the request log per meterTranscript call, repeated only if a later file needs older rows. */
+/**
+ * One read of the request log for all the files of a scan (parsing it again per file took seconds), repeated
+ * only if a later file needs older rows, or has replies so new that the proxy may have logged them since.
+ */
 function proxyReader(): ProxyRows {
   let from = Infinity;
+  let at = 0;
   let rows: RequestEvent[] = [];
-  return (since) => {
-    if (since < from) [from, rows] = [since, readRequestsSince(since)];
+  return (since, until) => {
+    if (since < from || until > at - 60000) {
+      from = Math.min(since, from);
+      at = Date.now();
+      rows = readRequestsSince(from);
+    }
     return rows;
   };
 }
@@ -87,8 +95,7 @@ export interface MeterResult {
 }
 
 /** Meter a session transcript and the transcripts of the subagents it launched (separate files, same spend). */
-export function meterTranscript(sessionId: string, transcriptPath: string | undefined, project?: string): MeterResult {
-  const proxyRows = proxyReader();
+export function meterTranscript(sessionId: string, transcriptPath: string | undefined, project?: string, proxyRows: ProxyRows = proxyReader()): MeterResult {
   const total = meterFile(sessionId, transcriptPath, proxyRows, project);
   if (!transcriptPath) return total;
   const dir = path.join(transcriptPath.replace(/\.jsonl$/, ''), 'subagents');
@@ -155,7 +162,8 @@ function meterFile(_sessionId: string, transcriptPath: string | undefined, proxy
   res.replies = replies.size;
 
   if (replies.size) {
-    const logged = proxyRows(Math.min(...[...replies.values()].map((x) => x.ts)) - PROXY_MATCH_MS);
+    const times = [...replies.values()].map((x) => x.ts);
+    const logged = proxyRows(Math.min(...times) - PROXY_MATCH_MS, Math.max(...times));
     const cfg = loadConfig();
     const window = effectiveWindow(cfg).window;
     const baseline = cfg.savings.baselineContextTokens;
@@ -209,6 +217,7 @@ export function meterRecent(maxAgeMs = 24 * 3600 * 1000): MeterResult {
     return total;
   }
   const cutoff = Date.now() - maxAgeMs;
+  const proxyRows = proxyReader();
   for (const d of dirs) {
     let files: string[] = [];
     try {
@@ -224,7 +233,7 @@ export function meterRecent(maxAgeMs = 24 * 3600 * 1000): MeterResult {
         continue;
       }
       // Project label: last segment of the encoded project dir (e.g. -Users-me-code-app -> app).
-      const r = meterTranscript('', full, d.split('-').filter(Boolean).pop());
+      const r = meterTranscript('', full, d.split('-').filter(Boolean).pop(), proxyRows);
       total.replies += r.replies;
       total.recorded += r.recorded;
       total.skippedProxy += r.skippedProxy;

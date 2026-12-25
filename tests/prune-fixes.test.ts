@@ -132,6 +132,32 @@ describe('disk housekeeping', () => {
     expect(has(outside)).toBe(true);
   });
 
+  it('history and graph caches: a total size cap, oldest first', () => {
+    // sparse files: the size counts, the disk and the clock are spared
+    const sized = (f: string, mb: number, age: number) => {
+      put(f, '', age);
+      fs.truncateSync(f, mb * 1024 * 1024);
+      const t = (Date.now() - age * DAY) / 1000;
+      fs.utimesSync(f, t, t);
+      return f;
+    };
+    const archived = (n: string) => put(grug('archive', '-p', `${n}.jsonl`));
+    const hist = [3, 2, 1].map((age) => sized(grug('cache', 'history', `${sha(archived(`s${age}`), 16)}.json`), 60, age));
+    const graph = [3, 2, 1].map((age) => sized(grug('cache', 'graph', `p${age}.json`), 25, age));
+    const marker = put(grug('cache', 'graph', 'p3.refresh'));
+    pruneAll(Date.now(), BUDGET);
+    expect(hist.map(has)).toEqual([false, true, true]);
+    expect(graph.map(has)).toEqual([false, true, true]);
+    expect(has(marker)).toBe(false);
+  });
+
+  it('old heartbeats drain even when the rules before used up the time', () => {
+    for (let i = 0; i < 80; i++) put(grug('bridge', 'sessions', `dead-${i}.json`), '{}', 3);
+    const live = put(grug('bridge', 'sessions', 'live.json'), '{}');
+    expect(pruneAll(Date.now(), 0).by.bridge).toBeGreaterThan(25);
+    expect(has(live)).toBe(true);
+  });
+
   it('out of time: a batch goes now, the rest next run', () => {
     for (let i = 0; i < 80; i++) put(grug('cache', 'outputs', `grug-out-${i}.txt`), 'x', 8);
     expect(pruneAll(Date.now(), 0).removed).toBe(25);

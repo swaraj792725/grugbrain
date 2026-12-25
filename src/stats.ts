@@ -317,7 +317,7 @@ export function trafficCheck(sinceMs = Date.now() - 24 * 3600 * 1000): { session
   } catch {
     /* no sessions yet */
   }
-  const reqs = readRequests().filter((r) => r.ts >= sinceMs && !r.tag);
+  const reqs = readRequestsSince(sinceMs).filter((r) => r.ts >= sinceMs && !r.tag); // the end of the log, not 15 MB of it
   const metered = reqs.filter((r) => r.source === 'transcript').length;
   return { sessions, requests: reqs.length - metered, metered };
 }

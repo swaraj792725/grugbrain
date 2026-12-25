@@ -21,6 +21,11 @@ const BACKUP_KEEP_MS = 7 * DAY;
 const BACKUP_KEEP_NEWEST = 10;
 const FOREIGN_KEEP_MS = 60 * DAY;
 const METER_KEEP_MS = 30 * DAY;
+/** Both caches are rebuilt from their source when a file is missing, so only their total size needs a limit. */
+const HISTORY_MAX_BYTES = 150 * 1024 * 1024;
+const GRAPH_MAX_BYTES = 64 * 1024 * 1024;
+/** The bridge runs last and the rules before it can use up all the time: its backlog grew faster than 25 a run. */
+const BRIDGE_MIN_MS = 500;
 /** The clock is looked at every N files, so each run gets somewhere even with no time left. */
 const BATCH = 25;
 
@@ -100,6 +105,33 @@ const pruneFolder = (sub: string): Rule => (t, now, deadline) => {
   for (const k of kept.sort((a, b) => a.st.mtimeMs - b.st.mtimeMs)) {
     if (total <= OUTPUT_MAX_BYTES) break;
     if (remove(k.f, k.st, t)) total -= k.st.size;
+  }
+};
+
+/** After `rule`: keep the .json files of a cache folder under `max` bytes in total, oldest first. */
+const capped = (rule: Rule, sub: string, max: number): Rule => (t, now, deadline) => {
+  rule(t, now, deadline);
+  const dir = ownDir('cache', sub);
+  const kept: { f: string; st: fs.Stats }[] = [];
+  let total = 0;
+  let i = 0;
+  for (const n of names(dir)) {
+    if (!n.endsWith('.json')) continue;
+    if (late(i++, deadline) && total <= max) return; // next run
+    const f = path.join(dir!, n);
+    const st = fileStat(f);
+    if (!st) continue;
+    kept.push({ f, st });
+    total += st.size;
+  }
+  if (total <= max) return;
+  for (const k of kept.sort((a, b) => a.st.mtimeMs - b.st.mtimeMs)) {
+    if (total <= max) break;
+    if (!remove(k.f, k.st, t)) continue;
+    total -= k.st.size;
+    const marker = k.f.replace(/\.json$/, '.refresh'); // code graph only
+    const ms = fileStat(marker);
+    if (ms) remove(marker, ms, t);
   }
 };
 
@@ -269,7 +301,7 @@ const pruneForeign: Rule = (t, now, deadline) => {
 
 const bridge: Rule = (t, now, deadline) => {
   if (!ownDir('bridge')) return;
-  const r = cleanupBridge(now, deadline);
+  const r = cleanupBridge(now, Math.max(deadline, Date.now() + BRIDGE_MIN_MS));
   t.removed += r.removed;
   t.bytes += r.bytes;
 };
@@ -281,8 +313,8 @@ const RULES: [string, Rule][] = [
   ['outputs', pruneFolder('outputs')],
   ['media', pruneFolder('media')],
   ['foreign', pruneForeign],
-  ['history', pruneOrphans(['cache', 'history'], ['foreign', 'archive'], 16, HISTORY_GRACE_MS)],
-  ['graph', pruneGraph],
+  ['history', capped(pruneOrphans(['cache', 'history'], ['foreign', 'archive'], 16, HISTORY_GRACE_MS), 'history', HISTORY_MAX_BYTES)],
+  ['graph', capped(pruneGraph, 'graph', GRAPH_MAX_BYTES)],
   // A meter state deleted while its transcript exists would count that transcript twice.
   ['meter', pruneOrphans(['meter'], ['foreign'], 20, METER_KEEP_MS)],
   ['bridge', bridge]

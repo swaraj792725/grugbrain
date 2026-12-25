@@ -81,6 +81,8 @@ export function installedPlugins(): InstalledPlugin[] {
 
 /** Which installed plugin a namespaced name belongs to (`plugin:skill`, `plugin:server:x`, `mcp__plugin_<name>_<server>__tool`). */
 function ownerOf(names: string[], s: string, mcp = false): string | undefined {
+  // most listing items are no plugin's at all: say so before building a string per installed name
+  if (mcp ? !s.startsWith('mcp__plugin_') : !s.includes(':')) return undefined;
   let best: string | undefined;
   for (const n of names) {
     const hit = mcp ? s.startsWith(`mcp__plugin_${n}_`) : s.startsWith(`${n}:`) || s.startsWith(`plugin:${n}:`);
@@ -314,6 +316,48 @@ function lastOn(keys: string[], on: (settings: any, key: string) => boolean, dir
   return out;
 }
 
+const HEAD_STEPS = [256 * 1024, 2 * 1024 * 1024];
+const TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * A transcript in whole-line pieces: its start in two steps (where the first listings are), then its end
+ * (listings re-added after a compaction). Days of transcripts run to gigabytes (3.2 GB in 3 days, 453 MB in one
+ * file): the middle of a long one is not read, and the caller stops as soon as it knows enough.
+ */
+function* headAndTail(file: string): Generator<string> {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    const read = (from: number, to: number) => {
+      const b = Buffer.allocUnsafe(to - from);
+      return b.subarray(0, fs.readSync(fd, b, 0, b.length, from));
+    };
+    let pos = 0;
+    for (const step of HEAD_STEPS) {
+      if (pos >= size) return;
+      const to = Math.min(size, step);
+      const b = read(pos, to);
+      const end = to < size ? b.lastIndexOf(10) + 1 : b.length;
+      if (!end) continue; // one line longer than this step
+      yield b.toString('utf8', 0, end);
+      pos += end;
+    }
+    if (pos >= size) return;
+    const from = Math.max(pos, size - TAIL_BYTES);
+    const b = read(from, size);
+    yield b.toString('utf8', from > pos ? b.indexOf(10) + 1 : 0); // a jump lands mid-line
+  } catch {
+    /* gone or unreadable */
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Plugins set off in settings that still load. Claude Code 2.1.345 in the desktop app ignores
  * `enabledPlugins: false` for plugins synced from claude.ai (seen 2026-12-14: all 8 off in settings, their skills and
@@ -338,44 +382,61 @@ export function stillLoaded(days = 3, described?: Set<string>): { key: string; n
   const since = offSince(off.map((p) => p.key));
   const names = off.map((p) => p.name);
   const seen: Record<string, number> = {};
-  for (const f of transcripts(days)) {
-    let text = '';
-    try {
-      text = fs.readFileSync(f, 'utf8');
-    } catch {
-      continue;
-    }
+  const all = transcripts(days);
+  // The skills answer needs only the newest chats, read to their end. Every other file stops as soon as its plugins
+  // are settled: reading 3 days of transcripts whole cost 20 s of CPU.
+  const newestMain = new Set(
+    short.length
+      ? all
+          .filter((f) => !/[\\/]subagents[\\/]/.test(f)) // a subagent's listing is not the chat's
+          .map((f) => {
+            try {
+              return { f, m: fs.statSync(f).mtimeMs };
+            } catch {
+              return { f, m: 0 };
+            }
+          })
+          .sort((x, y) => y.m - x.m)
+          .slice(0, 3)
+          .map((x) => x.f)
+      : []
+  );
+  for (const f of all) {
     const hit = new Set<string>();
+    const skills = newestMain.has(f);
     let listedAt = 0;
-    const full: string[] = [];
-    for (const line of linesWith(text, '"attachment"')) {
-      if (!/"(skill_listing|deferred_tools_delta|agent_listing_delta|mcp_instructions_delta)"/.test(line)) continue;
-      let e: any;
-      try {
-        e = JSON.parse(line);
-      } catch {
-        continue;
+    let full: string[] = [];
+    for (const text of headAndTail(f)) {
+      for (const line of linesWith(text, '"attachment"')) {
+        if (!/"(skill_listing|deferred_tools_delta|agent_listing_delta|mcp_instructions_delta)"/.test(line)) continue;
+        let e: any;
+        try {
+          e = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const ts = tsOf(e) || 0;
+        const a = e.attachment || {};
+        // The chat's newest listing is the one that counts: an older one may be from before the app restarted.
+        if (skills && a.type === 'skill_listing' && ts >= listedAt) {
+          listedAt = ts;
+          const lines = String(a.content || '').split('\n');
+          full = short.filter((n) => ts >= (shortSince[n] || 0) && lines.some((l) => l.startsWith(`- ${n}: `)));
+        }
+        const items = [
+          ...(Array.isArray(a.names) ? a.names : []),
+          ...(a.type === 'deferred_tools_delta' && Array.isArray(a.addedLines) ? a.addedLines : []),
+          ...(Array.isArray(a.addedTypes) ? a.addedTypes : []),
+          ...(Array.isArray(a.addedNames) ? a.addedNames : []),
+          ...(Array.isArray(a.needsAuthMcpServers) ? a.needsAuthMcpServers : []),
+          ...(Array.isArray(a.pendingMcpServers) ? a.pendingMcpServers : [])
+        ];
+        for (const n of items) if (typeof n === 'string') {
+          const p = ownerOf(names, n) || ownerOf(names, n, true);
+          if (p && ts >= (since[p] || 0)) hit.add(p);
+        }
       }
-      const ts = tsOf(e) || 0;
-      const a = e.attachment || {};
-      // a subagent's listing is not the chat's
-      if (short.length && a.type === 'skill_listing' && !/[\\/]subagents[\\/]/.test(f)) {
-        listedAt = Math.max(listedAt, ts);
-        const lines = String(a.content || '').split('\n');
-        full.push(...short.filter((n) => ts >= (shortSince[n] || 0) && lines.some((l) => l.startsWith(`- ${n}: `))));
-      }
-      const items = [
-        ...(Array.isArray(a.names) ? a.names : []),
-        ...(a.type === 'deferred_tools_delta' && Array.isArray(a.addedLines) ? a.addedLines : []),
-        ...(Array.isArray(a.addedTypes) ? a.addedTypes : []),
-        ...(Array.isArray(a.addedNames) ? a.addedNames : []),
-        ...(Array.isArray(a.needsAuthMcpServers) ? a.needsAuthMcpServers : []),
-        ...(Array.isArray(a.pendingMcpServers) ? a.pendingMcpServers : [])
-      ];
-      for (const n of items) if (typeof n === 'string') {
-        const p = ownerOf(names, n) || ownerOf(names, n, true);
-        if (p && ts >= (since[p] || 0)) hit.add(p);
-      }
+      if (!skills && hit.size === off.length) break; // every one found: the rest adds nothing
     }
     for (const p of hit) seen[p] = (seen[p] || 0) + 1;
     if (listedAt > newest) [newest, inNewest] = [listedAt, full];
