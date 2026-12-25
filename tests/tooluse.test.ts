@@ -7,6 +7,19 @@ import { breakEven, deferEffect, deferPlan, deferSaved, neverDefer, toolGroup, u
 import { cacheReadMult, priceFor } from '../src/tokens.js';
 import { useSandbox } from './helpers/sandbox.js';
 
+// Lets a test act while a scan is listing the transcripts.
+const listHook = vi.hoisted(() => ({ run: undefined as undefined | (() => void) }));
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>();
+  const readdirSync = (...args: any[]) => {
+    const run = listHook.run;
+    listHook.run = undefined;
+    run?.();
+    return (real.readdirSync as any)(...args);
+  };
+  return { ...real, readdirSync };
+});
+
 // A fixed clock: the module reads Date.now() itself for retention, so only Date is faked.
 const NOW = Date.parse('2026-12-20T12:00:00.000Z');
 const DAY = 86400000;
@@ -135,6 +148,56 @@ describe('tooluse', () => {
       append('s1', [reply(NOW - DAY)]);
       updateToolUse();
       expect(repliesIn(f)).toBe(2);
+    });
+
+    describe('a plan stored while the scan runs', () => {
+      const file = () => path.join(sb.dir(), '.grug', 'tooluse.json');
+      const P1 = { at: NOW - 3 * DAY, tools: ['mcp__big__a'], shared: [] };
+      const P2 = { at: NOW - 1000, tools: ['mcp__big__b'], shared: [] };
+      const write = (over: object) => fs.writeFileSync(file(), JSON.stringify({ ...index(), ...over }));
+      /** an index holding P1, and one more reply for the next scan to read */
+      function start(): string {
+        const f = append('s1', [origin(), reply(NOW - DAY)]);
+        updateToolUse();
+        write({ plan: P1 });
+        append('s1', [reply(NOW - DAY)]);
+        return f;
+      }
+
+      it('is kept, with its dropped record and the scan results', () => {
+        const f = start();
+        listHook.run = () => write({ plan: P2, dropped: { mcp__big__a: NOW - 1000 } });
+        updateToolUse();
+        expect(index().plan).toEqual(P2);
+        expect(index().dropped).toEqual({ mcp__big__a: NOW - 1000 });
+        expect(repliesIn(f)).toBe(2);
+      });
+
+      it('stays removed when it was switched off', () => {
+        start();
+        listHook.run = () => write({ plan: undefined, dropped: { mcp__big__a: NOW - 1000 } });
+        updateToolUse();
+        expect(index().plan).toBeUndefined();
+        expect(index().dropped).toEqual({ mcp__big__a: NOW - 1000 });
+      });
+
+      it('still loses expired dropped records', () => {
+        start();
+        listHook.run = () => write({ dropped: { old: NOW - 400 * DAY } });
+        updateToolUse();
+        expect(index().dropped?.old).toBeUndefined();
+      });
+
+      it.each([
+        ['missing', () => fs.rmSync(file())],
+        ['unreadable', () => fs.writeFileSync(file(), '{half')],
+        ['of another version', () => fs.writeFileSync(file(), '{"v":-1}')]
+      ])('keeps the plan in memory when the file is %s', (_, damage) => {
+        start();
+        listHook.run = damage;
+        updateToolUse();
+        expect(index().plan).toEqual(P1);
+      });
     });
 
     it('reads a transcript that shrank from its start', () => {
@@ -435,6 +498,45 @@ describe('tooluse', () => {
       expect(index().plan).toBeUndefined();
     });
 
+    it('does not take a tool it dropped from the plan for one the app defers by itself', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      const cfg = loadConfig();
+      cfg.appSlim.keepTools = 'mcp__big';
+      saveConfig(cfg);
+      expect(deferPlan({ force: true, save: true }).tools).toEqual([]);
+      expect(Object.keys(index().dropped)).toEqual(['mcp__big__a', 'mcp__big__b']);
+      const names = ['mcp__big__a', 'mcp__big__b'];
+      // new chats carry them again, a chat that loaded the old plan goes on leaving them out
+      append('fresh', [origin(), shape(NOW + 500, names.map((n) => def(n)))], NOW + 500);
+      append('old', [origin(), listing(NOW + 1000, names), shape(NOW + 1000, [def('Read')])], NOW + 1000);
+      vi.setSystemTime(NOW + 1000);
+      updateToolUse();
+      cfg.appSlim.keepTools = '';
+      saveConfig(cfg);
+      const again = deferPlan({ force: true, save: true, now: NOW + 4 * DAY });
+      expect(again.tools).toEqual(names);
+      expect(again.shared).toEqual([]);
+      expect(index().dropped).toEqual({});
+      const at = NOW + 4 * DAY + 1000;
+      vi.setSystemTime(at);
+      append('new', [origin(), listing(at, names), shape(at, [def('Read')]), reply(at)], at);
+      updateToolUse();
+      expect(deferSaved().tokens).toBeGreaterThan(19000);
+    });
+
+    it('remembers the names of a plan deleted by switching placement off', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      const cfg = loadConfig();
+      cfg.appSlim.tools = false;
+      saveConfig(cfg);
+      deferPlan({ save: true });
+      expect(index().dropped).toEqual({ mcp__big__a: NOW, mcp__big__b: NOW });
+    });
+
     it('keeps the plan across a change of the index format', () => {
       project();
       updateToolUse();
@@ -537,6 +639,41 @@ describe('tooluse', () => {
       append('s1', [reply(NOW, ['mcp__big__a'])]);
       updateToolUse();
       expect(deferSaved().tokens - afterLoad).toBeCloseTo(half, -1);
+    });
+
+    it('charges one extra reply for several tools loaded together', () => {
+      withPlan();
+      append('s1', [...cutRequest(NOW), reply(NOW)]);
+      updateToolUse();
+      const { cutTokens } = deferEffect();
+      const before = deferSaved().tokens;
+      append('s1', [loadedBy(NOW, planned), reply(NOW)]);
+      updateToolUse();
+      const price = priceFor(OPUS, 100000);
+      const read = cacheReadMult(OPUS);
+      const charge = 100000 + (90 * price.output) / (price.input * read) + (2 / read) * cutTokens;
+      expect(deferSaved().tokens - before).toBeCloseTo(-charge, -2);
+    });
+
+    it('takes only planned tools off the saving when the app puts definitions back', () => {
+      withPlan();
+      append('s1', [listing(NOW, planned), shape(NOW, [def('Read'), def('WebFetch')]), delta(NOW, { loadedBeforeSummaryNames: ['WebFetch'] }), reply(NOW)]);
+      updateToolUse();
+      const { cutTokens } = deferEffect();
+      expect(cutTokens).toBeGreaterThan(19000);
+      expect(deferSaved().tokens).toBe(cutTokens);
+    });
+
+    it('counts only the hours inside the window', () => {
+      withPlan();
+      const HOUR = 3600000;
+      append('s1', [...cutRequest(NOW - 30 * HOUR), reply(NOW - 30 * HOUR), reply(NOW - 2 * HOUR)]);
+      updateToolUse();
+      expect(deferSaved().replies).toBe(2);
+      expect(deferSaved(NOW - DAY).replies).toBe(1);
+      expect(deferSaved(NOW - DAY).tokens).toBe(deferSaved().tokens / 2);
+      // an hour that began before the window is left out whole
+      expect(deferSaved(NOW - 2 * HOUR + 1).replies).toBe(0);
     });
 
     it.each(['readdedNames', 'surfacedNames', 'loadedBeforeSummaryNames'])('treats %s as loaded: no charge, no credit', (key) => {
@@ -652,7 +789,7 @@ describe('tooluse', () => {
     it('a null or segs-less entry in tooluse.json is dropped', () => {
       const db = path.join(sb.dir(), '.grug', 'tooluse.json');
       fs.mkdirSync(path.dirname(db), { recursive: true });
-      for (const bad of [{ v: 2, files: { a: null }, tools: {} }, { v: 2, files: { a: { v: 2 } }, tools: { T: [1, 1, 1], U: null }, plan: {} }]) {
+      for (const bad of [{ v: 3, files: { a: null }, tools: {} }, { v: 3, files: { a: { v: 3 } }, tools: { T: [1, 1, 1], U: null }, plan: {} }]) {
         fs.writeFileSync(db, JSON.stringify(bad));
         expect(calls, JSON.stringify(bad)).not.toThrow();
       }

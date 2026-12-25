@@ -31,8 +31,9 @@ import { loadConfig, paths, readJson, userHome, writeJsonAtomic } from './config
 import { CACHE_WRITE_1H_MULT, cacheReadMult, priceFor } from './tokens.js';
 import { toolSearchOn } from './toolsearch.js';
 
-const SCAN_VERSION = 2;
+const SCAN_VERSION = 3;
 const DAY = 86400000;
+const HOUR = 3600000;
 /** Segments older than this no longer say how tools are used. */
 const KEEP_MS = 14 * DAY;
 /** A tool not seen in any request or tool listing for this long is forgotten. */
@@ -133,7 +134,7 @@ interface FileState {
   cutTokens?: number;
   /** when that request was sent */
   shapeAt?: number;
-  /** per day: [replies while tools were left out, read-token units saved net of the extra replies] */
+  /** per UTC hour: [replies while tools were left out, read-token units saved net of the extra replies] */
   saved?: Record<string, [number, number]>;
 }
 
@@ -146,6 +147,8 @@ interface Db {
   tools: ToolTable;
   /** `shared`: planned tools the app also defers by itself in some chats; left out, never credited */
   plan?: { at: number; tools: string[]; shared?: string[] };
+  /** name -> when it left the stored plan: chats that loaded the old plan go on deferring it */
+  dropped?: Record<string, number>;
   /** when a pass first read everything that was waiting: no plan from half the picture */
   full?: number;
 }
@@ -158,7 +161,7 @@ function loadDb(): Db {
   const db: Db = { v: SCAN_VERSION, files: {}, tools: {} };
   // The plan outlives a change of the index format: the app goes on deferring by it, and a scan that had
   // forgotten it would take those tools for ones the app defers by itself.
-  if (raw?.plan && Array.isArray(raw.plan.tools) && typeof raw.plan.at === 'number') db.plan = { at: raw.plan.at, tools: names(raw.plan.tools), shared: names(raw.plan.shared) };
+  takePlan(db, raw);
   const d: any = raw && raw.v === SCAN_VERSION && raw.files && typeof raw.files === 'object' ? raw : null;
   if (!d) return db;
   // damaged entries are dropped, not trusted
@@ -166,6 +169,14 @@ function loadDb(): Db {
   for (const [name, row] of Object.entries<any>(d.tools || {})) if (!unsafeName(name) && Array.isArray(row) && row.length === 5) db.tools[name] = row as ToolTable[string];
   if (typeof d.full === 'number') db.full = d.full;
   return db;
+}
+
+/** Set `plan` and `dropped` to what the stored index `raw` says. */
+function takePlan(db: Db, raw: any): void {
+  delete db.plan;
+  delete db.dropped;
+  if (raw?.plan && Array.isArray(raw.plan.tools) && typeof raw.plan.at === 'number') db.plan = { at: raw.plan.at, tools: names(raw.plan.tools), shared: names(raw.plan.shared) };
+  for (const [name, at] of Object.entries<any>(raw?.dropped || {})) if (!unsafeName(name) && typeof at === 'number') (db.dropped ||= {})[name] = at;
 }
 
 /** Tool names come from transcripts: these would reach into the object itself. */
@@ -177,7 +188,15 @@ const names = (x: unknown): string[] => (Array.isArray(x) ? x.filter((n): n is s
  * own: they say nothing about the app's chats.
  */
 const isForeign = (ep: string | undefined) => !!ep && !ep.startsWith('claude-desktop');
-const dayOf = (ts: number) => String(Math.floor(ts / DAY));
+const hourOf = (ts: number) => String(Math.floor(ts / HOUR));
+
+/** Keep the record of names that left the stored plan: `left` just did, `planned` are in it again. */
+function noteDropped(db: Db, left: string[], planned: string[], now: number): void {
+  const dropped = (db.dropped ||= {});
+  for (const n of left) dropped[n] = now;
+  for (const n of planned) delete dropped[n];
+  for (const [n, at] of Object.entries(dropped)) if (at <= now - MIXED_MS) delete dropped[n];
+}
 
 /** What one written token and one ToolSearch reply cost, in cache-read tokens of this model. */
 function units(model: string | undefined, ctx: number): { write: number; search: number } {
@@ -269,8 +288,8 @@ function scanFile(db: Db, file: string, budget: { left: number; cut?: boolean },
   }
   const cut = now - KEEP_MS;
   st.segs = st.segs.filter((s) => s.t > cut).slice(-400);
-  const oldest = Math.floor(now / DAY) - SAVED_KEEP_DAYS;
-  for (const d of Object.keys(st.saved || {})) if (Number(d) < oldest) delete st.saved![d];
+  const oldest = Math.floor((now - SAVED_KEEP_DAYS * DAY) / HOUR);
+  for (const h of Object.keys(st.saved || {})) if (Number(h) < oldest) delete st.saved![h];
   return true;
 }
 
@@ -398,7 +417,9 @@ function noteShape(db: Db, st: FileState, shape: { tools: any[] }, ts: number): 
     if (inline.has(n) || planned.has(n)) continue;
     const row = rowOf(table, n) || (table[n] = [0, 0, 0, 0, 0]);
     row[2] = Math.max(row[2], ts);
-    row[4] = Math.max(row[4], ts);
+    // a name that just left the plan is still deferred by chats running the old one, not by the app
+    const left = db.dropped && Object.prototype.hasOwnProperty.call(db.dropped, n) ? db.dropped[n] : undefined;
+    if (left === undefined || ts - left >= MIXED_MS) row[4] = Math.max(row[4], ts);
   }
   // Left out = planned, known, not inline, and this chat lists it as deferred (or declares it).
   const left = [...planned].filter((n) => (rowOf(table, n)?.[0] || 0) > 0 && !inline.has(n) && deferred.has(n));
@@ -415,18 +436,17 @@ function noteShape(db: Db, st: FileState, shape: { tools: any[] }, ts: number): 
 function creditReply(db: Db, st: FileState, cur: Seg, ts: number, ctx: number, used: string[], fresh: boolean): void {
   if (st.part || !st.cut?.length || !st.cutTokens) return;
   const back = (cur.l ||= []);
-  const row = ((st.saved ||= {})[dayOf(ts)] ||= [0, 0]);
+  const row = ((st.saved ||= {})[hourOf(ts)] ||= [0, 0]);
   const newly = [...new Set([...(st.refs || []), ...used])].filter((n) => st.cut!.includes(n) && !back.includes(n));
   if (newly.length) {
     const u = units(st.model, ctx);
-    for (const n of newly) {
-      row[1] -= ctx + u.search + u.write * sizeOf(db.tools, [n]);
-      back.push(n);
-    }
+    // one extra reply loaded them all; each definition is written into the cache
+    row[1] -= ctx + u.search + u.write * sizeOf(db.tools, newly);
+    back.push(...newly);
   }
   if (fresh) {
     row[0]++;
-    row[1] += Math.max(0, st.cutTokens - sizeOf(db.tools, back));
+    row[1] += Math.max(0, st.cutTokens - sizeOf(db.tools, back.filter((n) => st.cut!.includes(n))));
   }
 }
 
@@ -480,7 +500,16 @@ export function updateToolUse(files?: (string | undefined)[], opts: { now?: numb
   if (!files) touched += prune(db, now);
   const nowFull = !files && !more && !db.full;
   if (nowFull) db.full = now;
-  if (touched || nowFull) save(db);
+  if (touched || nowFull) {
+    // A scan takes seconds, and a new plan may have been stored meanwhile. The plan is not the scan's to
+    // change, so the stored one is kept; a file that is missing or unreadable leaves the one in memory.
+    const r = readJson<any>(dbFile());
+    if (r.ok && r.value?.v === SCAN_VERSION) {
+      takePlan(db, r.value);
+      pruneDropped(db, now);
+    }
+    save(db);
+  }
   return { files: touched, more };
 }
 
@@ -498,6 +527,16 @@ function prune(db: Db, now: number): number {
     delete db.tools[name];
     n++;
   }
+  return n + pruneDropped(db, now);
+}
+
+function pruneDropped(db: Db, now: number): number {
+  let n = 0;
+  for (const [name, at] of Object.entries(db.dropped || {})) {
+    if (at > now - MIXED_MS) continue;
+    delete db.dropped![name];
+    n++;
+  }
   return n;
 }
 
@@ -506,19 +545,19 @@ const savedFile = () => path.join(paths.home(), 'tooluse-saved.json');
 function save(db: Db): void {
   try {
     writeJsonAtomic(dbFile(), db);
-    // The saving per day, as a file of its own: the status line and the app's footer ask for it every few
+    // The saving per hour, as a file of its own: the status line and the app's footer ask for it every few
     // seconds, and the index itself is megabytes.
-    const days: Record<string, [number, number, number]> = {};
+    const hours: Record<string, [number, number, number]> = {};
     for (const st of Object.values(db.files)) {
       const rate = (priceFor(st.model).input * cacheReadMult(st.model)) / 1e6;
-      for (const [day, row] of Object.entries(st.saved || {})) {
-        const d = (days[day] ||= [0, 0, 0]);
-        d[0] += row[0];
-        d[1] += row[1];
-        d[2] += row[1] * rate;
+      for (const [hour, row] of Object.entries(st.saved || {})) {
+        const h = (hours[hour] ||= [0, 0, 0]);
+        h[0] += row[0];
+        h[1] += row[1];
+        h[2] += row[1] * rate;
       }
     }
-    writeJsonAtomic(savedFile(), { v: SCAN_VERSION, days });
+    writeJsonAtomic(savedFile(), { v: SCAN_VERSION, hours });
   } catch {
     /* read-only home: decide from what is in memory */
   }
@@ -601,6 +640,7 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
     if (opts.save) {
       const db = loadDb();
       if (db.plan) {
+        noteDropped(db, db.plan.tools, [], now);
         delete db.plan;
         save(db);
       }
@@ -697,6 +737,7 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
     const want = new Set(tools);
     // the same set keeps its date, or the hold would never run out
     if (old.length !== want.size || !old.every((n) => want.has(n))) {
+      noteDropped(db, old.filter((n) => !want.has(n)), tools, now);
       db.plan = { at: now, tools, shared };
       // a planned tool stays known while the plan holds it
       for (const n of tools) table[n][2] = Math.max(table[n][2], now);
@@ -734,16 +775,17 @@ export function deferEffect(): DeferEffect {
 /**
  * What leaving tools out has saved since `sinceMs`: tokens not re-read, net of the extra replies that
  * loaded a tool back, priced at each chat's cache-read rate. Counted from the requests themselves.
+ * Only hours that start at or after `sinceMs` count, so a window is never given more than it saved.
  */
 export function deferSaved(sinceMs = 0): { replies: number; tokens: number; usd: number } {
-  const r = readJson<{ v: number; days: Record<string, [number, number, number]> }>(savedFile());
-  const days = r.ok && r.value && r.value.v === SCAN_VERSION && r.value.days && typeof r.value.days === 'object' ? r.value.days : {};
-  const first = Math.floor(sinceMs / DAY);
+  const r = readJson<{ v: number; hours: Record<string, [number, number, number]> }>(savedFile());
+  const hours = r.ok && r.value && r.value.v === SCAN_VERSION && r.value.hours && typeof r.value.hours === 'object' ? r.value.hours : {};
+  const first = Math.ceil(sinceMs / HOUR);
   let replies = 0;
   let tokens = 0;
   let usd = 0;
-  for (const [day, row] of Object.entries(days)) {
-    if (Number(day) < first || !Array.isArray(row)) continue;
+  for (const [hour, row] of Object.entries(hours)) {
+    if (Number(hour) < first || !Array.isArray(row)) continue;
     replies += Number(row[0]) || 0;
     tokens += Number(row[1]) || 0;
     usd += Number(row[2]) || 0;
