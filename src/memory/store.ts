@@ -49,6 +49,7 @@ export interface MemoryDB {
 export type BufferEvent =
   | { t: 'start'; ts: number; cwd: string; source?: string }
   | { t: 'prompt'; ts: number; text: string }
+  | { t: 'turn'; ts: number } // a turn the app started itself (task notice, other session, CI event): no prompt text kept
   | { t: 'file'; ts: number; path: string; op: 'read' | 'edit'; ranged?: boolean }
   | { t: 'cmd'; ts: number; cmd: string }
   | { t: 'assistant'; ts: number; text: string }
@@ -60,6 +61,7 @@ export type BufferEvent =
   | { t: 'idle'; ts: number; since: number }
   | { t: 'shot'; ts: number; key: string; tokens: number }
   | { t: 'mcp'; ts: number; name: string; ro: boolean }
+  | { t: 'check'; ts: number; tool: string } // a non-Bash check ran (browser, simulator, preview, test tool)
   | { t: 'img'; ts: number; tokens: number; src: string }
   | { t: 'guided'; ts: number }
   | { t: 'use'; ts: number; k: 'grug' | 'read' | 'grep' | 'glob' }
