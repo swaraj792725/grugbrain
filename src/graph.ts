@@ -11,7 +11,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { paths, userHome, writeJsonAtomic } from './config.js';
+import { paths, userHome, writeFileAtomic } from './config.js';
 import { RepoFile, renderRepoMap, scanRepo } from './compress/repomap.js';
 import { extractSymbolLines, languageOf } from './compress/skeleton.js';
 import { findSymbol } from './mcp.js';
@@ -24,7 +24,12 @@ export interface GraphIndex {
   root: string;
   built: number;
   files: RepoFile[];
+  /** EXTRACTOR_V that parsed the files; entries from another version are read again. */
+  x?: number;
 }
+
+/** Bump when symbol or import extraction changes. */
+const EXTRACTOR_V = 1;
 
 const MARKERS = ['.git', 'package.json', 'pyproject.toml', 'setup.py', 'requirements.txt', 'go.mod', 'Cargo.toml', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Gemfile', 'composer.json', 'mix.exs', 'Package.swift', 'CMakeLists.txt', 'Makefile', 'deno.json', 'tsconfig.json'];
 export const STALE_MS = 10 * 60 * 1000;
@@ -52,12 +57,15 @@ export function loadGraphIndex(cwd: string): GraphIndex | null {
 /** Scan and cache. With a deadline, returns null (and caches nothing) if the scan could not finish. */
 export function buildGraphIndex(cwd: string, deadline = 0): GraphIndex | null {
   const root = path.resolve(cwd);
-  const files = scanRepo(root, 5000, deadline);
+  const old = loadGraphIndex(cwd);
+  // Unchanged files (same mtime and size) need no second read: hand the scan what is already parsed.
+  const reuse = new Map((old?.x === EXTRACTOR_V && old.root === root ? old.files : []).map((f) => [f.rel, f]));
+  const files = (scanRepo as (dir: string, maxFiles: number, deadline: number, reuse: Map<string, RepoFile>) => ReturnType<typeof scanRepo>)(root, 5000, deadline, reuse);
   if (!files.complete && deadline) return null;
-  // Keep only a few relative imports per file (the dependency chain in code hints); drop the rest to keep the cache small.
-  const g: GraphIndex = { v: 1, root, built: Date.now(), files: files.map((f) => ({ ...f, imports: f.imports.filter((i) => i.startsWith('.')).slice(0, 8) })) };
+  // Keep the relative imports (dependency chain in code hints, and importedBy of reused entries); drop the rest to keep the cache small.
+  const g: GraphIndex = { v: 1, root, built: Date.now(), x: EXTRACTOR_V, files: files.map((f) => ({ ...f, imports: f.imports.filter((i) => i.startsWith('.')).slice(0, 32) })) };
   try {
-    writeJsonAtomic(indexPath(cwd), g);
+    writeFileAtomic(indexPath(cwd), JSON.stringify(g)); // compact: every hook parses this file
   } catch {
     /* best-effort */
   }
@@ -133,7 +141,7 @@ export function overlayFresh(index: GraphIndex, fresh: string[], max = 12): Grap
 
 export const GRAPH_FIRST =
   'Before reading a whole file, use the code map and line ranges here: Grep for the symbol, then Read with offset/limit for just that part ' +
-  '(a ranged Read also satisfies Edit). The grugbrain outline tool shows a big unfamiliar file\'s shape cheaply.';
+  '(a ranged Read also satisfies Edit).';
 
 /** Session-start block: instruction + compact repo map (hot files from memory rank higher). */
 export function sessionCodeMap(cwd: string, budgetTokens: number, hotFiles: string[] = []): { text: string; tokens: number; files: number; stale: boolean } | null {
@@ -152,6 +160,15 @@ export function sessionCodeMap(cwd: string, budgetTokens: number, hotFiles: stri
 
 function bareName(sym: string): string {
   return sym.replace(/\(\)$/, '').replace(/^(class|interface|type|enum|struct|trait|record)\s+/, '');
+}
+
+/**
+ * A compound identifier (camelCase, snake_case) standing alone in the prompt. A plain word
+ * (start, order, state) is ordinary English ("restart"), so it has to pass the relevance gate.
+ */
+function namedInPrompt(name: string, promptLower: string): boolean {
+  if (name.length < 5 || !/_|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(name)) return false;
+  return new RegExp(`(?<![\\w$])${name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`).test(promptLower);
 }
 
 function splitIdent(s: string): string {
@@ -216,7 +233,7 @@ export function relevantCode(
         sym: s,
         symLine: f.symLines?.[i],
         text: `${name.toLowerCase()} ${splitIdent(name)} ${relText}`,
-        exact: name.length >= 5 && promptLower.includes(name.toLowerCase())
+        exact: namedInPrompt(name, promptLower)
       });
     });
   }

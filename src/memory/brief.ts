@@ -5,7 +5,7 @@
  */
 
 import { estimateTokens } from '../tokens.js';
-import { keywords, MemNode, MemoryDB, neighbors, projectName, projectNodes, score, similarity } from './store.js';
+import { isJunkNote, keywords, MemNode, MemoryDB, neighbors, projectName, projectNodes, score, similarity } from './store.js';
 
 function ago(ts: number, now = Date.now()): string {
   const m = Math.round((now - ts) / 60000);
@@ -45,7 +45,7 @@ export function buildBrief(db: MemoryDB, project: string, budgetTokens: number, 
   b.add(`[grugbrain memory: ${projectName(project)}, ${totalSessions} past session(s). Auto-maintained. Check these notes (and the code map) before re-exploring the repo or asking the user again; verify against the code before relying.]`);
 
   const notes = nodes
-    .filter((n) => n.type === 'note')
+    .filter((n) => n.type === 'note' && !isJunkNote(n))
     .sort((a, c) => score(c, halfLife, now) - score(a, halfLife, now));
   const files = nodes
     .filter((n) => n.type === 'file')
@@ -93,7 +93,7 @@ export function recall(
   const kwText = kws.join(' ');
   const scored: Array<{ n: MemNode; s: number }> = [];
   for (const n of projectNodes(db, project)) {
-    if (exclude.has(n.id) || n.type === 'project') continue;
+    if (exclude.has(n.id) || n.type === 'project' || (n.type === 'note' && isJunkNote(n))) continue;
     let rel = 0;
     const words = [n.data?.prompts, n.data?.highlights].flatMap((v) => (Array.isArray(v) ? v : [])); // a digest's prompts is a count
     const hay = (n.label + ' ' + (n.data?.outcome || '') + ' ' + words.join(' ')).toLowerCase();

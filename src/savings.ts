@@ -4,6 +4,7 @@
  *       + the smaller chat from auto-compaction (tokens not re-read on later replies, at cache-read price)
  *       + prompt-cache savings on requests where grug added the cache
  *       - what grug's own additions cost (memory briefs, recalls, code hints, avoidable cache misses).
+ * The smaller-chat part is net of the compactions that made the chat smaller (summary call + cache re-write).
  * Each part carries a tier so the UI can say how sure it is:
  *   measured = content grug really removed (sizes are real, tokens estimated from text length);
  *   derived  = computed from real context-size drops in your transcripts, assuming the chat would
@@ -13,6 +14,7 @@
  * own (the smaller-chat part already counts the benefit; counting both would double count it).
  */
 
+import { compactFigures } from './floor.js';
 import { summarize, Summary } from './stats.js';
 import { priceFor } from './tokens.js';
 
@@ -38,6 +40,8 @@ export interface Savings {
   pct: number;
   /** Of the gross savings, the part that is not plain measured text cutting (derived + estimate). */
   estimatedUsd: number;
+  /** Most of the headline is derived or modeled: print "est." next to it. */
+  estimated: boolean;
   /** Headline restricted to measured text cutting only, for "of which". */
   measuredNetUsd: number;
   measuredPct: number;
@@ -63,7 +67,12 @@ function topModel(s: Summary): string {
   return top ? top[0] : 'claude-sonnet-5-5';
 }
 
-export function computeSavings(sinceMs = 0, s: Summary = summarize(sinceMs)): Savings {
+/** `compactUnits`: one compaction in input tokens (floor.ts measures it); 0 while there is too little data. */
+export function computeSavings(
+  sinceMs = 0,
+  s: Summary = summarize(sinceMs),
+  compactUnits: number = compactFigures()?.compactUnits ?? 0
+): Savings {
   const price = priceFor(topModel(s)).input / 1e6;
   const parts: SavingPart[] = [];
   for (const g of GROUPS) {
@@ -73,7 +82,7 @@ export function computeSavings(sinceMs = 0, s: Summary = summarize(sinceMs)): Sa
     const usd = UNPRICED.has(g.key) ? 0 : tokens * price;
     parts.push({ key: g.key, label: g.label, tokens: UNPRICED.has(g.key) ? 0 : tokens, usd, count, tier: 'measured', measured: true });
   }
-  parts.push({ key: 'context', label: 'Smaller chat (auto-compaction)', tokens: s.ctxCutTokens, usd: s.ctxCutUsd, count: 0, tier: 'derived', measured: false });
+  parts.push({ key: 'context', label: 'Smaller chat (auto-compaction)', tokens: s.ctxCutTokens, usd: Math.max(0, s.ctxCutUsd - compactUnits * s.compactionInputUsd), count: 0, tier: 'derived', measured: false });
   parts.push({ key: 'cache', label: 'Better prompt caching', tokens: 0, usd: s.grugCacheSavedUsd, count: 0, tier: 'estimate', measured: false });
   const spentTokens = Object.values(s.savedByKind).reduce((n, v) => n + (v < 0 ? -v : 0), 0);
   const costUsd = spentTokens * price;
@@ -86,6 +95,7 @@ export function computeSavings(sinceMs = 0, s: Summary = summarize(sinceMs)): Sa
     spendUsd: s.costUsd,
     savedUsd,
     estimatedUsd: savedUsd - measuredUsd,
+    estimated: savedUsd - measuredUsd > measuredNetUsd,
     costUsd,
     netUsd,
     pct: share(netUsd),

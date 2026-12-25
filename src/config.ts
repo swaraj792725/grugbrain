@@ -90,7 +90,8 @@ export interface GrugConfig {
     tips: boolean;
     /** Always-on panel: second row with animation and savings bar. */
     panel: boolean;
-    /** Re-run the status line every N seconds so the animation and timers move (Claude Code refreshInterval, min 1). */
+    /** Re-run the status line every N seconds, on top of event updates, so the animation and the idle cache timer move
+     *  (Claude Code refreshInterval, min 1). Each run starts a node process (~65 MB), so keep it slow. */
     refreshSeconds: number;
   };
   /** One-line grug summary (savings bar, context bar) as a user-only message, for the desktop app where no status line is drawn. */
@@ -306,7 +307,7 @@ export function defaultConfig(): GrugConfig {
     },
     updateCheck: true,
     appPlugin: { enabled: true },
-    statusLine: { enabled: true, wrap: '', tips: true, panel: true, refreshSeconds: 2 },
+    statusLine: { enabled: true, wrap: '', tips: true, panel: true, refreshSeconds: 30 },
     appSummary: { enabled: true, everyPrompts: 8 },
     savings: { baselineContextTokens: 500000 },
     contextAlert: {
@@ -441,12 +442,44 @@ const RANGES: Record<string, [number, number]> = {
   'quality.verifyMaxRounds': [1, 5]
 };
 
-export function loadConfig(): GrugConfig {
+/** Defaults shipped by older versions. Older installs wrote every default into config.json, which pinned them. */
+const RETIRED_DEFAULTS: Record<string, number> = {
+  'autoCompact.windowTokens': 200000,
+  'statusLine.refreshSeconds': 2,
+  'proxy.trimThresholdChars': 24000,
+  'proxy.trimKeepHeadChars': 10000,
+  'proxy.trimKeepTailChars': 6000
+};
+
+/** Unset retired defaults, only in such a full dump: in a file of overrides the same number is the user's choice. */
+function dropRetired(saved: any): any {
+  // saveConfig never writes a default, so a file naming all three of these was written in full.
+  if (!saved || !['port', 'upstream', 'terse'].every((k) => k in saved)) return saved;
+  for (const [key, old] of Object.entries(RETIRED_DEFAULTS)) {
+    const [group, leaf] = key.split('.');
+    if (saved[group]?.[leaf] === old) delete saved[group][leaf];
+  }
+  return saved;
+}
+
+/** config.json exists but does not parse: the parse error, else null. */
+export function configError(): string | null {
   const raw = readJson(paths.config());
-  const cfg = deepMerge(defaultConfig(), raw.ok ? raw.value : {});
+  return !raw.ok && raw.exists ? raw.error || 'unreadable' : null;
+}
+
+/** Defaults + config.json, without GRUG_SET: the one to use when the result will be saved. */
+export function loadSavedConfig(): GrugConfig {
+  const raw = readJson(paths.config());
+  const cfg = deepMerge(defaultConfig(), raw.ok ? dropRetired(raw.value) : {});
   // Repair values saved by older versions without validation (e.g. "full # comment" typed in zsh).
   const t = String(cfg.terse).trim().split(/\s+/)[0];
   cfg.terse = (ENUMS.terse.includes(t) ? t : 'lite') as GrugConfig['terse'];
+  return cfg;
+}
+
+export function loadConfig(): GrugConfig {
+  const cfg = loadSavedConfig();
   // GRUG_SET="a.b=v,c=w": per-process overrides that are never saved (bench ablations, one-off runs).
   for (const pair of String(process.env.GRUG_SET || '').split(',')) {
     const i = pair.indexOf('=');
@@ -460,13 +493,29 @@ export function loadConfig(): GrugConfig {
   return cfg;
 }
 
+/** The leaves of `value` that differ from `base`, or undefined when none do. */
+function overrides(value: any, base: any): any {
+  const plain = (v: any) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!plain(value) || !plain(base)) return JSON.stringify(value) === JSON.stringify(base) ? undefined : value;
+  const out: any = {};
+  for (const [k, v] of Object.entries(value)) {
+    const d = overrides(v, base[k]);
+    if (d !== undefined) out[k] = d;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Saves only what differs from the defaults, so a better default still reaches existing users. */
 export function saveConfig(cfg: GrugConfig): void {
-  writeJsonAtomic(paths.config(), cfg);
+  // loadConfig fell back to defaults on a broken file: writing now would destroy the user's settings.
+  const broken = configError();
+  if (broken) throw new Error(`${paths.config()} does not parse (${broken}). Fix or delete it; nothing was saved.`);
+  writeJsonAtomic(paths.config(), overrides(cfg, defaultConfig()) ?? {});
 }
 
 /** Set a dotted key, coercing "true"/"false"/numbers. */
 export function setConfigValue(key: string, value: string): GrugConfig {
-  const cfg = loadConfig();
+  const cfg = loadSavedConfig();
   assignConfigValue(cfg, key, value);
   saveConfig(cfg);
   return cfg;
@@ -534,11 +583,37 @@ export function writeJsonAtomic(file: string, value: unknown): void {
   writeFileAtomic(file, JSON.stringify(value, null, 2) + '\n');
 }
 
+/** Where a write to `file` has to land: a symlink (e.g. into dotfiles) is followed, even a dangling one. */
+function writeTarget(file: string): string {
+  let cur = file;
+  for (let hops = 0; hops < 10; hops++) {
+    try {
+      return fs.realpathSync(cur);
+    } catch {
+      /* missing, or a link to something missing */
+    }
+    try {
+      cur = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+    } catch {
+      break; // not a link: a new file
+    }
+  }
+  return cur;
+}
+
 export function writeFileAtomic(file: string, content: string): void {
-  ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, file);
+  const target = writeTarget(file);
+  ensureDir(path.dirname(target));
+  let mode: number | undefined;
+  try {
+    mode = fs.statSync(target).mode & 0o777; // keep 0600 files private (they can hold secrets)
+  } catch {
+    /* new file: default mode */
+  }
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
+  if (mode !== undefined) fs.chmodSync(tmp, mode); // the umask trimmed it
+  fs.renameSync(tmp, target);
 }
 
 /** Copy a file into ~/.grug/backups with a timestamp. Returns backup path or null. */

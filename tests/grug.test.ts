@@ -457,7 +457,7 @@ describe('installer safety', () => {
     const j = JSON.parse(fs.readFileSync(desk, 'utf8'));
     expect(j.mcpServers['token-diet']).toBeUndefined();
     expect(j.mcpServers.other).toEqual({ command: 'x' });
-    expect(path.isAbsolute(j.mcpServers.grugbrain.command)).toBe(true);
+    expect(path.isAbsolute(j.mcpServers['grugbrain-chat'].command)).toBe(true);
   });
 });
 
@@ -758,7 +758,7 @@ describe('transcript metering', () => {
   it('does not double count traffic the proxy already recorded', async () => {
     const { meterTranscript } = await import('../src/meter.js');
     const { recordRequest } = await import('../src/stats.js');
-    recordRequest({ ts: Date.now() - 1000, model: 'm', usage: {}, status: 200, trimmedTokens: 0, cacheBreakpointsAdded: 0 });
+    recordRequest({ ts: Date.now() - 1000, model: 'claude-opus-5-5', usage: { input_tokens: 2, cache_read_input_tokens: 40000, cache_creation_input_tokens: 1000, output_tokens: 5 }, status: 200, trimmedTokens: 0, cacheBreakpointsAdded: 0 });
     const t = path.join(tmp, 't2.jsonl');
     fs.writeFileSync(t, line('x1', 5) + '\n');
     const r = meterTranscript('s2', t, 'p');
@@ -1257,14 +1257,16 @@ describe('auto-recall', () => {
     // Cold, with a time budget: returns within budget-ish, marks the result partial.
     const t0 = Date.now();
     const cold = historyHits(cwd, 'flux capacitor overheats', { budgetMs: 1 }); // 1 ms: shorter than parsing 20 files, so partial even on a fast machine
-    expect(Date.now() - t0).toBeLessThan(1500);
+    // Timing means nothing on an overloaded machine; the results below are still checked.
+    const busy = os.loadavg()[0] > os.cpus().length * 2;
+    if (!busy) expect(Date.now() - t0).toBeLessThan(1500);
     expect(cold.partial).toBe(true);
     warmHistory(cwd); // what `grug warm` does in the background at session start
     const t1 = Date.now();
     const r = autoRecall({ cfg: loadConfig(), sessionId: 'lat', cwd, prompt: 'why does the flux capacitor overheat with QUANTUM_MODE' });
     const ms = Date.now() - t1;
     expect(r?.text).toContain('flux capacitor overheats');
-    expect(ms).toBeLessThan(400); // typical is well under 150ms; loose bound for slow CI
+    if (!busy) expect(ms).toBeLessThan(400); // typical is well under 150ms; loose bound for slow CI
   });
 });
 
@@ -1982,7 +1984,7 @@ describe('media wiring', () => {
   it('registers the hooks for MCP tools too, and shows media savings on the dashboard', async () => {
     installClaudeCode(false);
     const s = JSON.parse(fs.readFileSync(path.join(tmp, '.claude', 'settings.json'), 'utf8'));
-    expect(s.hooks.PreToolUse[0].matcher).toBe('Read|Grep|Edit|Write|MultiEdit|Agent|Task|Bash|mcp__.*');
+    expect(new RegExp(s.hooks.PreToolUse[0].matcher).test('mcp__Claude_Browser__computer')).toBe(true);
     expect(s.hooks.PostToolUse[0].matcher).toContain('mcp__.*');
     const { recordActivity } = await import('../src/stats.js');
     recordActivity({ kind: 'media', msg: 'Skipped a repeat screenshot', tokens: 1800 });
@@ -2339,7 +2341,7 @@ describe('status line panel', () => {
     const cfg = defaultConfig();
     const settings: any = {};
     applyStatusLine(settings, cfg, {} as any);
-    expect(settings.statusLine.refreshInterval).toBe(2);
+    expect(settings.statusLine.refreshInterval).toBe(30);
   });
 });
 
@@ -2990,7 +2992,7 @@ describe('headline is the overall saving', () => {
     expect(sv.parts.find((p) => p.key === 'handoff')?.usd ?? 0).toBe(0);
     const c = sv.parts.find((p) => p.key === 'context')!;
     expect(c.tier).toBe('derived');
-    expect(c.usd).toBeCloseTo((300000 * 4 * 0.1) / 1e6, 6);
+    expect(c.usd).toBeCloseTo((300000 * 4 * 0.05) / 1e6, 6); // Opus 5.5 cache reads are 5% of input
     expect(sv.netUsd).toBeGreaterThan(0);
     expect(sv.pct).toBeGreaterThan(sv.measuredPct);
     expect(sv.measuredNetUsd).toBe(0);
@@ -4611,7 +4613,7 @@ describe('chat <-> Code bridge', () => {
   it('install points the chat at its tier and the plugin at the mailbox', () => {
     fs.mkdirSync(path.dirname(claudeDesktopConfigPath()), { recursive: true });
     expect(installDesktop().ok).toBe(true);
-    expect(JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers.grugbrain.env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
+    expect(JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers['grugbrain-chat'].env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
   });
 });
 

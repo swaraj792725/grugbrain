@@ -7,7 +7,7 @@
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { ensureDir, paths } from './config.js';
-import { cacheSavingsOf, CACHE_READ_MULT, costOf, priceFor, Usage } from './tokens.js';
+import { cacheReadMult, cacheSavingsOf, costOf, priceFor, promptTokensOf, Usage } from './tokens.js';
 
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
 
@@ -25,6 +25,10 @@ export interface RequestEvent {
   tag?: string;
   /** Context tokens auto-compaction kept out of this reply versus the no-compaction baseline (derived from real context drops). */
   ctxCutTokens?: number;
+  /** Transcript message id: resumed and forked transcripts copy replies, which must count once. */
+  id?: string;
+  /** First reply after an auto-compaction that ctxCut counted: its cost is charged against the smaller-chat credit. */
+  compaction?: boolean;
   /** 'transcript' = measured from the session transcript (proxy not in the path). */
   source?: 'proxy' | 'transcript';
 }
@@ -101,6 +105,18 @@ export function recordActivity(a: Omit<Activity, 'ts'> & { ts?: number }): void 
   appendLine(paths.activity(), { ts: Date.now(), ...a, ...(tag && a.kind !== 'bench' ? { tag } : {}) });
 }
 
+function parseRows<T>(text: string, out: T[] = []): T[] {
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+      /* skip torn line */
+    }
+  }
+  return out;
+}
+
 function readLines<T>(file: string, limit = 50000): T[] {
   const out: T[] = [];
   for (const f of [file + '.1', file]) {
@@ -110,24 +126,62 @@ function readLines<T>(file: string, limit = 50000): T[] {
     } catch {
       continue;
     }
-    for (const line of text.split('\n')) {
-      if (!line) continue;
-      try {
-        out.push(JSON.parse(line));
-      } catch {
-        /* skip torn line */
-      }
-    }
+    parseRows(text, out);
   }
   return out.slice(-limit);
+}
+
+const TAIL_BYTES = 64 * 1024;
+/** Up to this many rows are read from the end of the log; above it the whole log is read. */
+const TAIL_LIMIT = 1000;
+
+/** Rows from the end of one log file: the window grows until `enough` or the whole file is read. */
+function tailRows<T>(file: string, enough: (rows: T[]) => boolean): T[] {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return [];
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    for (let want = TAIL_BYTES; ; want *= 4) {
+      const len = Math.min(size, want);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      const text = buf.toString('utf8');
+      // A window that starts mid-file starts mid-line: drop that first piece.
+      const rows = parseRows<T>(len < size ? text.slice(text.indexOf('\n') + 1) : text);
+      if (len >= size || enough(rows)) return rows;
+    }
+  } catch {
+    return [];
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function readRequests(): RequestEvent[] {
   return readLines<RequestEvent>(paths.events());
 }
 
+/**
+ * The end of the request log, far enough back to hold every proxy row from `since` on. Only proxy
+ * rows are in time order (transcript rows are appended late), so they alone say when to stop.
+ */
+export function readRequestsSince(since: number): RequestEvent[] {
+  const reached = (rows: RequestEvent[]) => rows.some((r) => r.source !== 'transcript' && r.ts < since);
+  const cur = tailRows<RequestEvent>(paths.events(), reached);
+  return reached(cur) ? cur : [...tailRows<RequestEvent>(paths.events() + '.1', reached), ...cur];
+}
+
 export function readActivity(limit = 5000): Activity[] {
-  return readLines<Activity>(paths.activity(), limit);
+  if (limit > TAIL_LIMIT) return readLines<Activity>(paths.activity(), limit);
+  // Status lines ask for a few rows every couple of seconds: do not parse megabytes for them.
+  const cur = tailRows<Activity>(paths.activity(), (r) => r.length >= limit);
+  if (cur.length >= limit) return cur.slice(-limit);
+  const old = tailRows<Activity>(paths.activity() + '.1', (r) => r.length >= limit - cur.length);
+  return [...old, ...cur].slice(-limit);
 }
 
 export interface Summary {
@@ -145,6 +199,9 @@ export interface Summary {
   /** Smaller chat from auto-compaction: tokens not re-read, and their cache-read price. */
   ctxCutTokens: number;
   ctxCutUsd: number;
+  /** Auto-compactions seen, and the sum of their models' input price per token (to charge what they cost). */
+  compactions: number;
+  compactionInputUsd: number;
   cacheHitRate: number;
   trimmedTokens: number;
   savedByKind: Record<string, number>;
@@ -154,9 +211,23 @@ export interface Summary {
   fallbacks: number;
 }
 
-export function summarize(sinceMs = 0): Summary {
-  const reqs = readRequests().filter((r) => r.ts >= sinceMs && !r.tag);
-  const acts = readActivity(50000).filter((a) => a.ts >= sinceMs && !a.tag);
+/** A resumed or forked transcript repeats earlier replies. Proxy rows are never repeats. */
+function uniqueReplies(reqs: RequestEvent[]): RequestEvent[] {
+  const seen = new Set<string>();
+  return reqs.filter((r) => {
+    // Rows logged before ids were stored: same time, model and full usage is the same reply.
+    const key = r.id || (r.source === 'transcript' ? `${r.ts}|${r.model}|${JSON.stringify(r.usage)}` : '');
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** `input`: logs the caller already read, so several windows cost one read. */
+export function summarize(sinceMs = 0, input?: { requests: RequestEvent[]; activity: Activity[] }): Summary {
+  const reqs = uniqueReplies((input ? input.requests : readRequests()).filter((r) => r.ts >= sinceMs && !r.tag));
+  const acts = (input ? input.activity : readActivity(50000)).filter((a) => a.ts >= sinceMs && !a.tag);
   const s: Summary = {
     requests: reqs.length,
     inputTokens: 0,
@@ -169,6 +240,8 @@ export function summarize(sinceMs = 0): Summary {
     trimSavedUsd: 0,
     ctxCutTokens: 0,
     ctxCutUsd: 0,
+    compactions: 0,
+    compactionInputUsd: 0,
     cacheHitRate: 0,
     trimmedTokens: 0,
     savedByKind: {},
@@ -190,10 +263,15 @@ export function summarize(sinceMs = 0): Summary {
     s.cacheSavedUsd += saved;
     s.trimmedTokens += r.trimmedTokens || 0;
     if (r.cacheBreakpointsAdded > 0) s.grugCacheSavedUsd += saved;
-    s.trimSavedUsd += ((r.trimmedTokens || 0) * priceFor(r.model).input) / 1e6;
+    const price = priceFor(r.model, promptTokensOf(u)).input;
+    s.trimSavedUsd += ((r.trimmedTokens || 0) * price) / 1e6;
+    if (r.compaction) {
+      s.compactions++;
+      s.compactionInputUsd += price / 1e6;
+    }
     if (r.ctxCutTokens) {
       s.ctxCutTokens += r.ctxCutTokens;
-      s.ctxCutUsd += (r.ctxCutTokens * priceFor(r.model).input * CACHE_READ_MULT) / 1e6;
+      s.ctxCutUsd += (r.ctxCutTokens * price * cacheReadMult(r.model)) / 1e6;
     }
     if (r.fallback) s.fallbacks++;
     const m = (s.byModel[r.model || 'unknown'] ||= { requests: 0, costUsd: 0 });

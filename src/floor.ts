@@ -14,7 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { GrugConfig, ensureDir, paths, readJson, userHome, writeJsonAtomic } from './config.js';
 import { toolSearchForcedSince } from './toolsearch.js';
-import { CACHE_READ_MULT, CACHE_WRITE_1H_MULT, CACHE_WRITE_MULT, priceFor } from './tokens.js';
+import { cacheReadMult, contextTokensOf, normalizeUsage, CACHE_WRITE_1H_MULT, CACHE_WRITE_MULT, priceFor } from './tokens.js';
 
 /** Room kept between the start floor and the window: Claude Code compacts ~30k below the window, plus a few turns of growth. */
 export const FLOOR_MARGIN = 80000;
@@ -188,8 +188,9 @@ function scanFile(db: FloorDb, file: string): void {
       st.thrash.push(ts);
       continue;
     }
-    const u = e.message?.usage;
-    const ctx = u ? (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) : 0;
+    // API-error entries are all zero (skipped below); some replies keep their numbers only in usage.iterations.
+    const u = normalizeUsage(e.message?.usage);
+    const ctx = contextTokensOf(e.message?.usage);
     // One reply can span several transcript lines with the same message id and usage.
     if (ctx > 0 && e.message?.id !== st.lastId) {
       st.lastId = e.message?.id;
@@ -317,9 +318,9 @@ const MIN_STEPS = 200;
 
 /**
  * Pick the window from how the context really moves. Between compactions it climbs from `base` to
- * window - COMPACT_BELOW, so every reply reads ~(base + top) / 2 from the cache (0.1x input price)
+ * window - COMPACT_BELOW, so every reply reads ~(base + top) / 2 from the cache (cacheReadMult x input price)
  * and every compaction costs a re-write (1h tier: 2x) plus a summary call. Bigger window: dearer
- * reads, rarer compactions. Per reply: 0.1 * (base + gap / 2) + compaction * growth / gap.
+ * reads, rarer compactions. Per reply: read * (base + gap / 2) + compaction * growth / gap.
  * Checked on 6 days of one user's transcripts: the model gives ~151k average context at 260k, measured 153k.
  * Pooled over projects: Claude Code takes one window for all of them. null until there is enough data.
  */
@@ -327,10 +328,20 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
   const sum = new Array(AGG_LEN).fill(0);
   let model = '';
   let modelAt = 0;
+  // Cache reads cost a different share of input per model: the mean over the replies counted here.
+  let readSum = 0;
+  let readWeight = 0;
   // Whole days after dataSince() (the day it falls in mixes both setups).
   const from = Math.ceil(dataSince(now) / DAY);
   for (const f of Object.values(db.files)) {
-    for (const [d, a] of Object.entries(f.agg || {})) if (Number(d) >= from) for (let i = 0; i < AGG_LEN; i++) sum[i] += a[i] || 0;
+    for (const [d, a] of Object.entries(f.agg || {})) {
+      if (Number(d) < from) continue;
+      for (let i = 0; i < AGG_LEN; i++) sum[i] += a[i] || 0;
+      if (f.model) {
+        readSum += cacheReadMult(f.model) * (a[0] || 0);
+        readWeight += a[0] || 0;
+      }
+    }
     if (f.model && f.at > modelAt) [model, modelAt] = [f.model, f.at];
   }
   const [replies, steps, grow, compactions, afterCtx, rewrite, summaryChars, w1h, w5m, starts, startCtx] = sum;
@@ -340,12 +351,13 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
   const writeMult = w1h + w5m ? (w1h * CACHE_WRITE_1H_MULT + w5m * CACHE_WRITE_MULT) / (w1h + w5m) : CACHE_WRITE_1H_MULT;
   const price = priceFor(model);
   const outMult = price.output / price.input;
+  const readMult = readWeight ? readSum / readWeight : cacheReadMult(model);
   const fixed = writeMult * (rewrite / compactions) + outMult * (summaryChars / compactions / 4);
   const unitsPerReply = (w: number) => {
     const top = w - COMPACT_BELOW;
     const gap = top - base;
     if (gap < 10000) return Infinity;
-    return CACHE_READ_MULT * (base + gap / 2) + ((fixed + CACHE_READ_MULT * top) * growth) / gap;
+    return readMult * (base + gap / 2) + ((fixed + readMult * top) * growth) / gap;
   };
   let best = 0;
   for (let w = 100000; w <= MAX_WINDOW; w += 10000) if (!best || unitsPerReply(w) < unitsPerReply(best)) best = w;
@@ -354,7 +366,7 @@ export function autoWindowModel(db: FloorDb = loadDb(), now = Date.now()): AutoW
     base,
     fresh: starts >= 3 ? startCtx / starts : 0,
     growth,
-    compactUnits: fixed + CACHE_READ_MULT * (best - COMPACT_BELOW),
+    compactUnits: fixed + readMult * (best - COMPACT_BELOW),
     replies,
     compactions,
     days: Math.max(1, (now - from * DAY) / DAY),

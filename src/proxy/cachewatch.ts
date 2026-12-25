@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { cacheWriteMult, CACHE_READ_MULT, priceFor, Usage } from '../tokens.js';
+import { cacheWriteMult, cacheReadMult, priceFor, Usage } from '../tokens.js';
 
 interface Fingerprint {
   ts: number;
@@ -90,7 +90,7 @@ export class CacheWatch {
     if (write < 4000 || write < read * 0.5) return null;
 
     const p = priceFor(fp.model);
-    const wastedUsd = (write * p.input * (cacheWriteMult(usage) - CACHE_READ_MULT)) / 1e6;
+    const wastedUsd = (write * p.input * (cacheWriteMult(usage) - cacheReadMult(fp.model))) / 1e6;
     const base = { wastedUsd, tokens: write };
     const ttlMs = usage.cache_creation?.ephemeral_1h_input_tokens ? 60 * 60000 : 5 * 60000;
     const idle = fp.ts - prev.ts;

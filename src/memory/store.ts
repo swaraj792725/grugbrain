@@ -15,7 +15,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { ensureDir, GrugConfig, paths, readJson, writeJsonAtomic } from '../config.js';
+import { ensureDir, GrugConfig, paths, readJson, writeFileAtomic, writeJsonAtomic } from '../config.js';
+import { isSynthetic } from '../synthetic.js';
 
 export type NodeType = 'project' | 'session' | 'file' | 'topic' | 'note' | 'digest';
 
@@ -91,6 +92,66 @@ export function loadMemory(): MemoryDB {
 
 export function saveMemory(db: MemoryDB): void {
   writeJsonAtomic(paths.memory(), db);
+  const src = memorySignature();
+  if (src) writeNoteIndex(src, noteRefs(db));
+}
+
+// ---------- notes index: what a hook before an edit needs, without parsing all of memory.json ----------
+
+export interface NoteRef {
+  id: string;
+  project: string;
+  label: string;
+  updated: number;
+}
+
+/** Note kinds worth raising before an edit (pinned notes always are). */
+const EDIT_KINDS = new Set(['decision', 'cause', 'preference', 'rule', 'fix']);
+
+/** A stored "preference" that is really a line of code ("Stop: [h('Stop', 120)]"), read out of pasted or generated text. */
+export function isJunkNote(n: { label: string; data?: any }): boolean {
+  if (n.data?.pinned && !n.data?.auto) return false; // typed with remember: the user's own words
+  const m = n.label.match(/^User preference:\s*(.*)$/s);
+  return !!m && /^\w+\s*(?:[:=]\s*(?:[[{(]|async\b|function\b)|\([^)]*\)\s*[;,{]?$)/.test(m[1]);
+}
+
+function noteRefs(db: MemoryDB): NoteRef[] {
+  return Object.values(db.nodes)
+    .filter((n) => n.type === 'note' && (n.data?.pinned || EDIT_KINDS.has(String(n.data?.kind || ''))) && !isJunkNote(n))
+    .map(({ id, project, label, updated }) => ({ id, project, label, updated }));
+}
+
+function noteIndexFile(): string {
+  return path.join(path.dirname(paths.memory()), 'notes-index.json');
+}
+
+function memorySignature(): { size: number; mtimeMs: number } | null {
+  try {
+    const { size, mtimeMs } = fs.statSync(paths.memory());
+    return { size, mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function writeNoteIndex(src: { size: number; mtimeMs: number }, notes: NoteRef[]): void {
+  try {
+    writeFileAtomic(noteIndexFile(), JSON.stringify({ src, notes }));
+  } catch {
+    /* only a cache */
+  }
+}
+
+/** Pinned and decision-like notes. Read from the index; rebuilt once when memory.json changed without it (older grug, hand edit). */
+export function loadNoteIndex(): NoteRef[] {
+  const src = memorySignature(); // taken before loading: a write in between only causes another rebuild
+  if (!src) return [];
+  const r = readJson<{ src?: { size: number; mtimeMs: number }; notes?: NoteRef[] }>(noteIndexFile());
+  const v = r.ok ? r.value : undefined;
+  if (v && v.src?.size === src.size && v.src?.mtimeMs === src.mtimeMs && Array.isArray(v.notes)) return v.notes;
+  const notes = noteRefs(loadMemory());
+  writeNoteIndex(src, notes);
+  return notes;
 }
 
 export function projectKey(cwd: string): string {
@@ -228,6 +289,9 @@ export function keywords(text: string, max = 5): string[] {
 
 const NOTE_RE = /\b(root cause|the fix|fixed by|fixed it|decided|decision|we chose|chose to|because|note that|important|gotcha|workaround|caveat|todo|must not|never|always|convention)\b/i;
 
+/** "It isn't merged yet, because..." is true for an hour, not a fact to keep. */
+const PASSING_STATE = /(?:\bnot|n['’]t)\b[^.;]{0,30}?\b(?:merged|pushed|committed|released|published|deployed)\s+yet\b|\bnot yet (?:been )?(?:merged|pushed|committed|released|published|deployed)\b/i;
+
 export function extractNotes(text: string, max = 3): string[] {
   const out: string[] = [];
   const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/`/g, '');
@@ -235,6 +299,7 @@ export function extractNotes(text: string, max = 3): string[] {
     const s = raw.replace(/^[\s\-*#>\d.)]+/, '').trim();
     if (s.length < 30 || s.length > 240) continue;
     if (!NOTE_RE.test(s)) continue;
+    if (PASSING_STATE.test(s)) continue;
     if (/^(let me|i'll|i will|now i|next,? i)/i.test(s)) continue;
     out.push(s);
     if (out.length >= max) break;
@@ -262,10 +327,31 @@ function oneLine(s: string, n: number): string {
 
 // ---------- ingest ----------
 
+function isManualPin(n: MemNode): boolean {
+  return !!n.data?.pinned && !n.data?.auto;
+}
+
+/** "remember: ..." or "grug remember ..." typed as a prompt. A sentence that only starts with the word is a normal prompt. */
+export const REMEMBER_RE = /^\s*(?:grug\s+remember\s*[:,-]?|remember\s*:)\s*(.{8,400})/i;
+const NOTE_PREFIX_RE = /^\s*note\s*:\s*(.{8,400})/i;
+
+/** The text a prompt asks to have pinned, or null. */
+export function parseRemember(text: string): string | null {
+  const m = text.match(REMEMBER_RE) || text.match(NOTE_PREFIX_RE);
+  return m ? m[1].trim() : null;
+}
+
 export function addNote(db: MemoryDB, project: string, text: string, ts = Date.now(), opts: { pinned?: boolean; from?: string; kind?: string; auto?: boolean } = {}): MemNode {
-  // Merge into an existing similar note instead of piling up.
-  for (const n of Object.values(db.nodes)) {
-    if (n.type === 'note' && n.project === project && similarity(n.label, text) >= 0.6) {
+  // Merge into an existing similar note instead of piling up. The same text's own node comes first: its label may have moved on.
+  const id = `note:${project}:${createHash('sha1').update(text).digest('hex').slice(0, 10)}`;
+  const manual = !!opts.pinned && !opts.auto;
+  for (const n of db.nodes[id] ? [db.nodes[id]] : Object.values(db.nodes)) {
+    if (n.id === id || (n.type === 'note' && n.project === project && similarity(n.label, text) >= 0.6)) {
+      // The newer wording wins ("never ..." after "always ..."); only another remember: rewrites a manual pin.
+      if (ts >= n.updated && (manual || !isManualPin(n))) {
+        n.label = text;
+        n.updated = ts;
+      }
       // Count each source session once, so re-ingesting a session never inflates a note.
       const sources: string[] = n.data?.sources || [];
       if (!opts.from || !sources.includes(opts.from)) {
@@ -273,14 +359,13 @@ export function addNote(db: MemoryDB, project: string, text: string, ts = Date.n
         n.updated = Math.max(n.updated, ts);
         if (opts.from) n.data = { ...n.data, sources: [...sources, opts.from].slice(-20) };
       }
-      if (text.length > n.label.length) n.label = text;
       if (opts.pinned && !n.data?.pinned) n.data = { ...n.data, pinned: true, ...(opts.auto ? { auto: true } : {}) };
+      else if (manual && n.data?.auto) n.data = { ...n.data, auto: false };
       if (opts.kind && !n.data?.kind) n.data = { ...n.data, kind: opts.kind };
       if (opts.from) link(db, n.id, opts.from);
       return n;
     }
   }
-  const id = `note:${project}:${createHash('sha1').update(text).digest('hex').slice(0, 10)}`;
   const node = upsert(
     db,
     {
@@ -327,7 +412,7 @@ export function ingestSession(db: MemoryDB, sessionId: string, events = readBuff
   const cwd = start?.cwd;
   if (!cwd) return null;
   const project = projectKey(cwd);
-  const prompts = events.filter((e) => e.t === 'prompt') as Array<Extract<BufferEvent, { t: 'prompt' }>>;
+  const prompts = events.filter((e) => e.t === 'prompt' && !isSynthetic(e.text)) as Array<Extract<BufferEvent, { t: 'prompt' }>>;
   const fileEvs = events.filter((e) => e.t === 'file') as Array<Extract<BufferEvent, { t: 'file' }>>;
   const cmds = events.filter((e) => e.t === 'cmd').length;
   const lastAssistant = [...events].reverse().find((e) => e.t === 'assistant') as Extract<BufferEvent, { t: 'assistant' }> | undefined;
@@ -382,9 +467,8 @@ export function ingestSession(db: MemoryDB, sessionId: string, events = readBuff
     link(db, fid, pid, 0);
   }
 
-  const REMEMBER_RE = /^\s*(?:remember|note|grug remember)\s*[:,-]?\s+/i;
   const topicText = prompts
-    .filter((p) => !REMEMBER_RE.test(p.text))
+    .filter((p) => parseRemember(p.text) === null)
     .map((p) => p.text)
     .join('\n');
   for (const k of keywords(topicText, 5)) {
@@ -395,15 +479,15 @@ export function ingestSession(db: MemoryDB, sessionId: string, events = readBuff
   }
 
   for (const p of prompts) {
-    const m = p.text.match(/^\s*(?:remember|note|grug remember)\s*[:,-]?\s+(.{8,400})/i);
-    if (m) addNote(db, project, m[1].trim(), p.ts, { pinned: true, from: sid });
+    const pin = parseRemember(p.text);
+    if (pin) addNote(db, project, pin, p.ts, { pinned: true, from: sid });
   }
   if (lastAssistant) for (const n of extractNotes(lastAssistant.text)) addNote(db, project, n, lastAssistant.ts, { from: sid });
   // Durable facts picked from the transcript at handoff time (decisions, root causes, preferences, commands).
   for (const ev of events)
     if (ev.t === 'facts')
       for (const f of ev.items || [])
-        if (f?.text) addNote(db, project, String(f.text).slice(0, 400), f.ts || ev.ts, { from: sid, kind: f.kind, ...(isStandingRule(f) ? { pinned: true, auto: true } : {}) });
+        if (f?.text && !isJunkNote({ label: String(f.text) })) addNote(db, project, String(f.text).slice(0, 400), f.ts || ev.ts, { from: sid, kind: f.kind, ...(isStandingRule(f) ? { pinned: true, auto: true } : {}) });
   capAutoPins(db, project);
 
   if (opts.touched) opts.touched.add(project);
@@ -531,11 +615,14 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
       for (let j = i + 1; j < notes.length; j++) {
         const b = notes[j];
         if (!db.nodes[b.id] || similarity(a.label, b.label) < 0.6) continue;
+        const aHeld = isManualPin(a);
+        const bHeld = isManualPin(b);
+        // A manual pin's words beat captured ones; otherwise the newer wording wins.
+        if (aHeld === bHeld ? b.updated > a.updated : bHeld) a.label = b.label;
         a.touches += b.touches + 1;
         a.weight = Math.max(a.weight, b.weight);
         a.updated = Math.max(a.updated, b.updated);
-        if (b.data?.pinned) a.data = { ...a.data, pinned: true };
-        if (b.label.length > a.label.length) a.label = b.label;
+        if (a.data?.pinned || b.data?.pinned) a.data = { ...a.data, pinned: true, auto: !aHeld && !bHeld };
         for (const { node, w } of neighbors(db, b.id)) if (node.id !== a.id) link(db, a.id, node.id, w);
         removeNode(db, b.id);
         rep.merged++;

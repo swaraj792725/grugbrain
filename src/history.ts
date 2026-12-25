@@ -11,11 +11,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { paths, userHome, writeJsonAtomic } from './config.js';
+import { paths, userHome, writeFileAtomic } from './config.js';
 import { estimateTokens } from './tokens.js';
 import { queryTerms, rankPrompt, Ranked } from './relevance.js';
 import { archiveOnlyFiles } from './archive.js';
 import { stripPrivate } from './privacy.js';
+import { isSystemEntry } from './facts.js';
 
 export function projectTranscriptDir(cwd: string): string {
   const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(userHome(), '.claude'), 'projects');
@@ -44,6 +45,8 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 25;
 /** `history` tool: live transcripts plus this many archived sessions whose transcript is gone. */
 const DEEP_FILES = 300;
+/** With a time budget (hooks): cache bytes loaded per call. Loading a cache is not free either. */
+const HOOK_CACHE_BYTES = 8 * 1024 * 1024;
 // Text grug itself injected, or harness chatter: never worth recalling.
 const NOISE = /^\s*(\[grugbrain |<system-reminder>|<command-(name|message|args)>|<local-command-stdout>|Caveat: The messages below)/;
 
@@ -51,10 +54,23 @@ function clip(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) : s;
 }
 
+const SUMMARY = /^\s*This session is being continued from a previous conversation/;
+
+/**
+ * A "user" item nobody typed: a compaction summary stays findable under its own name, notices and
+ * hook feedback are dropped. Applied at read time too, so caches written earlier are covered.
+ */
+function asSaid(item: Item): Item | null {
+  if (item.who !== 'you') return item;
+  if (SUMMARY.test(item.text)) return { ...item, who: 'summary' };
+  return isSystemEntry(null, item.text) ? null : item;
+}
+
 function blocksText(content: any, who: string, out: Item[], ts: number) {
   const push = (w: string, t: string, max: number) => {
     if (!t || t.length < 12 || NOISE.test(t)) return;
-    out.push({ ts, who: w, text: clip(stripPrivate(t), max) });
+    const item = asSaid({ ts, who: w, text: clip(stripPrivate(t), max) });
+    if (item) out.push(item);
   };
   if (typeof content === 'string') return push(who, content, MAX_TEXT);
   if (!Array.isArray(content)) return;
@@ -81,7 +97,8 @@ function parseLines(text: string, items: Item[]) {
     }
     if (e.isSidechain || e.isMeta) continue;
     const ts = Date.parse(e.timestamp) || 0;
-    if (e.type === 'user') blocksText(e.message?.content, 'you', items, ts);
+    if (e.origin?.kind === 'task-notification') continue;
+    if (e.type === 'user') blocksText(e.message?.content, e.isCompactSummary ? 'summary' : 'you', items, ts);
     else if (e.type === 'assistant') blocksText(e.message?.content, 'Claude', items, ts);
   }
 }
@@ -134,7 +151,7 @@ export function transcriptItems(file: string, allowParse = true): Item[] | null 
     parseLines(complete, items);
     const offset = st.size - Buffer.byteLength(text.slice(lastNl + 1), 'utf8');
     try {
-      writeJsonAtomic(cachePath(file), { v: CACHE_V, size: st.size, mtime: st.mtimeMs, offset, items } satisfies CachedFile);
+      writeFileAtomic(cachePath(file), JSON.stringify({ v: CACHE_V, size: st.size, mtime: st.mtimeMs, offset, items } satisfies CachedFile));
     } catch {
       /* cache is best-effort */
     }
@@ -213,8 +230,10 @@ export interface HistoryHit extends Ranked {
 }
 
 export interface HistoryOptions {
-  /** Stop parsing uncached transcripts after this many ms (cached ones are always used). */
+  /** Stop parsing uncached transcripts after this many ms; also caps the cache bytes loaded (newest files first). */
   budgetMs?: number;
+  /** That cap, when budgetMs is set. */
+  cacheBytes?: number;
   /** Skip this transcript (the current session: it is already in context)... */
   excludeFile?: string;
   /** ...except items older than this (what auto-compaction removed from context). */
@@ -234,17 +253,31 @@ export function historyHits(cwd: string, query: string, opts: HistoryOptions = {
   const all: Array<{ item: Item; file: string }> = [];
   let partial = false;
   const excl = opts.excludeFile ? path.resolve(opts.excludeFile) : '';
+  const maxBytes = opts.budgetMs ? opts.cacheBytes ?? HOOK_CACHE_BYTES : Infinity;
+  let loaded = 0;
   for (const f of files) {
     const isCurrent = excl && path.resolve(f) === excl;
     if (isCurrent && !opts.excludeFileBefore) continue;
+    let bytes = 0;
+    try {
+      bytes = fs.statSync(cachePath(f)).size;
+    } catch {
+      /* not cached yet: the deadline covers parsing it */
+    }
+    if (loaded && loaded + bytes > maxBytes) {
+      partial = true;
+      continue;
+    }
+    loaded += bytes;
     const items = transcriptItems(f, !deadline || Date.now() < deadline);
     if (!items) {
       partial = true;
       continue;
     }
-    for (const item of items) {
-      if (isCurrent && !(item.ts && item.ts < opts.excludeFileBefore!)) continue;
-      all.push({ item, file: f });
+    for (const raw of items) {
+      if (isCurrent && !(raw.ts && raw.ts < opts.excludeFileBefore!)) continue;
+      const item = asSaid(raw);
+      if (item) all.push({ item, file: f });
     }
   }
   const docs = all.map((x) => x.item.text.toLowerCase());

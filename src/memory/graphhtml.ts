@@ -6,9 +6,15 @@
 import { writeFileAtomic } from '../config.js';
 import { MemoryDB, projectName, score } from './store.js';
 
+/** The page lays nodes out pair by pair every frame: ~13k of them froze the tab. Projects and digests always show. */
+const MAX_OTHER_NODES = 800;
+
 export function renderGraphHtml(db: MemoryDB, halfLife: number): string {
-  const nodes = Object.values(db.nodes).map((n) => {
-    const s = score(n, halfLife);
+  const all = Object.values(db.nodes).map((n) => ({ n, s: score(n, halfLife) }));
+  const hub = (x: (typeof all)[number]) => x.n.type === 'project' || x.n.type === 'digest';
+  const shown = [...all.filter(hub), ...all.filter((x) => !hub(x)).sort((a, b) => b.s - a.s).slice(0, MAX_OTHER_NODES)];
+  const kept = new Set(shown.map((x) => x.n.id));
+  const nodes = shown.map(({ n, s }) => {
     return {
       id: n.id,
       t: n.type,
@@ -19,8 +25,10 @@ export function renderGraphHtml(db: MemoryDB, halfLife: number): string {
       o: n.data?.outcome ? String(n.data.outcome).slice(0, 300) : ''
     };
   });
-  const edges = Object.values(db.edges).map((e) => [e.a, e.b, e.w]);
-  const data = JSON.stringify({ nodes, edges, generated: Date.now() }).replace(/</g, '\\u003c');
+  const edges = Object.values(db.edges)
+    .filter((e) => kept.has(e.a) && kept.has(e.b))
+    .map((e) => [e.a, e.b, e.w]);
+  const data = JSON.stringify({ nodes, edges, total: all.length, generated: Date.now() }).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>grugbrain memory graph</title>
@@ -61,7 +69,7 @@ const cv=document.getElementById('c'),ctx=cv.getContext('2d');let W,H,dpr;
 function size(){dpr=devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*dpr;cv.height=H*dpr}size();addEventListener('resize',size);
 const byId=new Map();D.nodes.forEach((n,i)=>{const a=i*2.399;const r=30+Math.sqrt(i)*18;n.x=Math.cos(a)*r;n.y=Math.sin(a)*r;n.vx=0;n.vy=0;n.r=n.t==='project'?11:n.t==='digest'?8:3+Math.min(6,Math.sqrt(n.s)*2);byId.set(n.id,n)});
 const E=D.edges.map(([a,b,w])=>[byId.get(a),byId.get(b),w]).filter(e=>e[0]&&e[1]);
-document.getElementById('stats').textContent=D.nodes.length+' nodes · '+E.length+' links · updated '+new Date(D.generated).toLocaleString();
+document.getElementById('stats').textContent=(D.nodes.length<D.total?'showing '+D.nodes.length+' of '+D.total:D.nodes.length)+' nodes · '+E.length+' links · updated '+new Date(D.generated).toLocaleString();
 let view={x:0,y:0,k:1},alpha=1;
 function visible(n){return !hidden.has(n.t)&&(!projSel.value||n.p===projSel.value)}
 function tick(){const N=D.nodes.filter(visible);if(alpha<0.005)return;

@@ -5,8 +5,7 @@
  *
  * - Reads only the bytes appended since the last call (offset kept per session).
  * - A reply appears once per content block with identical usage: de-duplicated by message id.
- * - If the proxy already recorded calls in the same time window, nothing is recorded here,
- *   so the same traffic is never counted twice.
+ * - A reply the proxy already recorded (same model and usage, close in time) is not recorded again.
  */
 
 import * as fs from 'node:fs';
@@ -14,9 +13,9 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadConfig, userHome } from './config.js';
 import { ensureDir, paths, readJson, writeJsonAtomic } from './config.js';
-import { readRequests, recordRequest } from './stats.js';
-import { Usage } from './tokens.js';
-import { effectiveWindow } from './floor.js';
+import { readRequestsSince, recordRequest, RequestEvent } from './stats.js';
+import { contextTokensOf, normalizeUsage, Usage } from './tokens.js';
+import { COMPACT_BELOW, effectiveWindow } from './floor.js';
 
 interface MeterState {
   offset: number;
@@ -27,9 +26,35 @@ interface MeterState {
   carry?: number;
 }
 
-/** Context a reply read: fresh + cached input. */
-function ctxOf(u: Usage): number {
-  return (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+/** A chat on a 200k model could never have grown past its window, whatever the usual chat size is. */
+function baselineFor(model: string, baseline: number): number {
+  return /claude-haiku-4/.test(model) ? Math.min(baseline, 200000 - COMPACT_BELOW) : baseline;
+}
+
+/** How far apart the proxy's time and the transcript's time of one reply may be. */
+const PROXY_MATCH_MS = 5 * 60000;
+
+/** Did the proxy log this very reply? Output is left out: the two can differ on it. */
+function sameReply(q: RequestEvent, model: string, u: Usage, ts: number): boolean {
+  if (q.tag || q.source === 'transcript' || q.model !== model || Math.abs(q.ts - ts) > PROXY_MATCH_MS) return false;
+  const p = normalizeUsage(q.usage);
+  return (
+    (p.input_tokens || 0) === (u.input_tokens || 0) &&
+    (p.cache_read_input_tokens || 0) === (u.cache_read_input_tokens || 0) &&
+    (p.cache_creation_input_tokens || 0) === (u.cache_creation_input_tokens || 0)
+  );
+}
+
+type ProxyRows = (since: number) => RequestEvent[];
+
+/** One read of the request log per meterTranscript call, repeated only if a later file needs older rows. */
+function proxyReader(): ProxyRows {
+  let from = Infinity;
+  let rows: RequestEvent[] = [];
+  return (since) => {
+    if (since < from) [from, rows] = [since, readRequestsSince(since)];
+    return rows;
+  };
 }
 
 /**
@@ -63,7 +88,8 @@ export interface MeterResult {
 
 /** Meter a session transcript and the transcripts of the subagents it launched (separate files, same spend). */
 export function meterTranscript(sessionId: string, transcriptPath: string | undefined, project?: string): MeterResult {
-  const total = meterFile(sessionId, transcriptPath, project);
+  const proxyRows = proxyReader();
+  const total = meterFile(sessionId, transcriptPath, proxyRows, project);
   if (!transcriptPath) return total;
   const dir = path.join(transcriptPath.replace(/\.jsonl$/, ''), 'subagents');
   let files: string[] = [];
@@ -73,7 +99,7 @@ export function meterTranscript(sessionId: string, transcriptPath: string | unde
     return total;
   }
   for (const f of files) {
-    const r = meterFile(sessionId, path.join(dir, f), project);
+    const r = meterFile(sessionId, path.join(dir, f), proxyRows, project);
     total.replies += r.replies;
     total.recorded += r.recorded;
     total.skippedProxy += r.skippedProxy;
@@ -81,7 +107,7 @@ export function meterTranscript(sessionId: string, transcriptPath: string | unde
   return total;
 }
 
-function meterFile(_sessionId: string, transcriptPath: string | undefined, project?: string): MeterResult {
+function meterFile(_sessionId: string, transcriptPath: string | undefined, proxyRows: ProxyRows, project?: string): MeterResult {
   const res: MeterResult = { replies: 0, recorded: 0, skippedProxy: 0 };
   if (!transcriptPath) return res;
   let size = 0;
@@ -109,7 +135,7 @@ function meterFile(_sessionId: string, transcriptPath: string | undefined, proje
   const complete = text.slice(0, lastNl);
 
   const seen = new Set(st.ids);
-  const replies = new Map<string, { model: string; usage: Usage; ts: number; side: boolean }>();
+  const replies = new Map<string, { model: string; usage: Usage; ctx: number; ts: number; side: boolean }>();
   for (const line of complete.split('\n')) {
     if (!line.includes('"usage"')) continue;
     let e: any;
@@ -120,23 +146,26 @@ function meterFile(_sessionId: string, transcriptPath: string | undefined, proje
     }
     const m = e?.message;
     if (e?.type !== 'assistant' || !m?.id || !m.usage || seen.has(m.id)) continue;
-    replies.set(m.id, { model: m.model || '', usage: m.usage, ts: Date.parse(e.timestamp) || Date.now(), side: e.isSidechain === true });
+    // API errors and usage limits are written as all-zero "replies": not spend, and not a compaction.
+    const ctx = contextTokensOf(m.usage);
+    if (m.model === '<synthetic>' || !ctx) continue;
+    replies.set(m.id, { model: m.model || '', usage: normalizeUsage(m.usage), ctx, ts: Date.parse(e.timestamp) || Date.now(), side: e.isSidechain === true });
   }
   st.offset += Buffer.byteLength(complete, 'utf8') + 1;
   res.replies = replies.size;
 
   if (replies.size) {
-    const first = Math.min(...[...replies.values()].map((x) => x.ts));
-    // Proxy already saw calls in this window? Then it counted this traffic; don't double count.
-    const proxied = readRequests().some((q) => !q.tag && q.source !== 'transcript' && q.ts >= first - 60000);
+    const logged = proxyRows(Math.min(...[...replies.values()].map((x) => x.ts)) - PROXY_MATCH_MS);
     const cfg = loadConfig();
     const window = effectiveWindow(cfg).window;
     const baseline = cfg.savings.baselineContextTokens;
     const ordered = [...replies.entries()].sort((a, b) => a[1].ts - b[1].ts);
     for (const [id, rep] of ordered) {
       seen.add(id);
-      const cut = rep.side ? 0 : ctxCut(st, ctxOf(rep.usage), window, baseline);
-      if (proxied) {
+      const carried = st.carry || 0;
+      const cut = rep.side ? 0 : ctxCut(st, rep.ctx, window, baselineFor(rep.model, baseline));
+      const compacted = (st.carry || 0) > carried;
+      if (logged.some((q) => sameReply(q, rep.model, rep.usage, rep.ts))) {
         res.skippedProxy++;
         continue;
       }
@@ -153,7 +182,9 @@ function meterFile(_sessionId: string, transcriptPath: string | undefined, proje
         status: 200,
         trimmedTokens: 0,
         cacheBreakpointsAdded: 0,
-        ...(cut > 0 && !proxied ? { ctxCutTokens: cut } : {}),
+        ...(cut > 0 ? { ctxCutTokens: cut } : {}),
+        ...(compacted ? { compaction: true } : {}),
+        id,
         project,
         source: 'transcript',
         ...(process.env.GRUG_TAG ? { tag: process.env.GRUG_TAG } : {})

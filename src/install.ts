@@ -13,7 +13,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { backupFile, userHome, grugHome, ensureDir, loadConfig, paths, readJson, saveConfig, writeFileAtomic, writeJsonAtomic } from './config.js';
+import { backupFile, userHome, grugHome, ensureDir, configError, defaultConfig, loadConfig, loadSavedConfig, paths, readJson, saveConfig, writeFileAtomic, writeJsonAtomic } from './config.js';
 import { recordActivity } from './stats.js';
 import { stripSlimOverrides } from './slim.js';
 import { stripPluginSlim } from './pluginslim.js';
@@ -25,6 +25,10 @@ import { bridgeDir } from './bridge.js';
 export const MARK = '--from=grugbrain';
 const LEGACY_KEYS = ['token-diet', 'claude-token-saver'];
 const SERVICE_LABEL = 'com.grugbrain.daemon';
+/** The chat server's own name: Code sessions in the desktop app also load the app's servers, and as
+ *  'grugbrain' its chat tools shadowed the full set registered in ~/.claude.json. */
+const DESKTOP_SERVER = 'grugbrain-chat';
+const hasDesktopServer = (desk: any): boolean => !!(desk?.mcpServers?.[DESKTOP_SERVER] || desk?.mcpServers?.grugbrain);
 
 export interface Step {
   target: string;
@@ -49,9 +53,13 @@ interface InstallState {
   /** Values that existed before grug managed them (restored on uninstall / when turned off). */
   tuning?: Record<string, { managed: boolean; prev: any }>;
   proxyInstalled?: boolean;
+  /** The ANTHROPIC_BASE_URL grug last wrote: grug's own even after `port` changes. */
+  proxyUrl?: string;
   /** The status line the user had before grug took it over (run inside ours via statusLine.wrap). */
   prevStatusLine?: any;
   service?: 'launchd' | 'systemd' | 'none';
+  /** What the last install set up: a plain `grug update` must not turn a declined part back on. */
+  options?: InstallOptions;
 }
 
 const statePath = () => path.join(paths.home(), 'install.json');
@@ -111,7 +119,7 @@ export function copyPlugin(builtDir: string): boolean {
   const to = pluginDir();
   fs.rmSync(to, { recursive: true, force: true });
   fs.cpSync(from, to, { recursive: true });
-  fs.writeFileSync(path.join(to, 'grug.json'), JSON.stringify({ argv: [process.execPath, installedCli(), 'app-status'], bridge: bridgeDir() }) + '\n');
+  fs.writeFileSync(path.join(to, 'grug.json'), JSON.stringify({ argv: [process.execPath, installedCli(), 'app-status'], bridge: loadConfig().bridge.enabled ? bridgeDir() : '' }) + '\n');
   // grug asleep in his cave: the band draws it the moment a session opens, before the first status arrives
   fs.writeFileSync(path.join(to, 'stage-sleep.svg'), grugStage('sleep'));
   return true;
@@ -142,12 +150,16 @@ function stripOurHooks(hooks: any): any {
   return out;
 }
 
-function ourHooks(): Record<string, any[]> {
-  const h = (event: string, timeout: number) => ({ type: 'command', command: hookCommand(event), timeout });
+/** MCP tools pre-tool can act on (mediaguard's screenshot dedupe); any other call would start node for nothing. */
+const PRE_TOOL_MATCHER = '^(Read|Grep|Edit|Write|MultiEdit|Agent|Task|Bash)$|^mcp__.*(screenshot|screen_shot|capture_screen|take_snapshot_image|computer|control)';
+
+/** grug's Claude Code hooks; `command` builds each one (bench points it at the build under test). */
+export function hookMap(command: (event: string) => string): Record<string, any[]> {
+  const h = (event: string, timeout: number) => ({ type: 'command', command: command(event), timeout });
   return {
     SessionStart: [{ hooks: [h('session-start', 10)] }],
     UserPromptSubmit: [{ hooks: [h('user-prompt', 10)] }],
-    PreToolUse: [{ matcher: 'Read|Grep|Edit|Write|MultiEdit|Agent|Task|Bash|mcp__.*', hooks: [h('pre-tool', 8)] }],
+    PreToolUse: [{ matcher: PRE_TOOL_MATCHER, hooks: [h('pre-tool', 8)] }],
     PostToolUse: [{ matcher: 'Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Grep|Glob|mcp__.*', hooks: [h('post-tool', 10)] }],
     Stop: [{ hooks: [h('stop', 120)] }],
     SubagentStart: [{ hooks: [h('subagent-start', 5)] }],
@@ -156,12 +168,17 @@ function ourHooks(): Record<string, any[]> {
   };
 }
 
+function ourHooks(): Record<string, any[]> {
+  return hookMap(hookCommand);
+}
+
 function statusLineCommand(): string {
   return `${q(process.execPath)} ${q(installedCli())} statusline ${MARK}`;
 }
 
 /** Put grug's status line in, keeping the user's own (it runs inside ours). Off or uninstall restores it. */
 export function applyStatusLine(settings: any, cfg: ReturnType<typeof loadConfig>, state: InstallState): void {
+  if (configError()) return; // the wrapped command could not be saved
   const cur = settings.statusLine;
   const ours = typeof cur?.command === 'string' && cur.command.includes(MARK);
   if (!cfg.statusLine.enabled) {
@@ -190,7 +207,9 @@ export function installClaudeCode(withProxy: boolean): Step[] {
   const file = claudeCodeSettingsPath();
   const { value: settings, step } = openConfig(file);
   if (step) return [step];
-  const cfg = loadConfig();
+  const broken = configError();
+  if (broken) return [configStep(broken)];
+  const cfg = loadSavedConfig();
   const state = loadState();
   const ours = `http://127.0.0.1:${cfg.port}`;
 
@@ -207,16 +226,25 @@ export function installClaudeCode(withProxy: boolean): Step[] {
     } else {
       const prev = settings.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_BASE_URL;
       const isDefault = !prev || /^https:\/\/api\.anthropic\.com\/?$/.test(prev);
-      if (prev && prev !== ours && !isDefault) {
+      // grug's URL from before a port change is not a gateway: chaining to it forwards to a port nothing serves.
+      // Installs that did not record it: a bare loopback URL where grug had put its proxy.
+      const old = !!prev && (state.proxyUrl ? prev === state.proxyUrl : !!state.proxyInstalled && /^http:\/\/127\.0\.0\.1:\d+$/.test(prev));
+      if (cfg.upstream === ours || cfg.upstream === state.proxyUrl || (old && cfg.upstream === prev)) {
+        steps.push({ target: 'proxy', ok: true, message: `Upstream reset: ${cfg.upstream} was grug itself` });
+        cfg.upstream = defaultConfig().upstream;
+        saveConfig(cfg);
+      }
+      if (prev && prev !== ours && !isDefault && !old) {
         // Chain: keep the user's gateway as grug's upstream.
         cfg.upstream = prev;
         saveConfig(cfg);
         state.prevBaseUrl = settings.env.ANTHROPIC_BASE_URL ?? null;
         steps.push({ target: 'proxy', ok: true, message: `Existing ANTHROPIC_BASE_URL kept as upstream: ${prev}` });
-      } else if (settings.env.ANTHROPIC_BASE_URL !== ours) {
+      } else if (settings.env.ANTHROPIC_BASE_URL !== ours && !(old && settings.env.ANTHROPIC_BASE_URL)) {
         state.prevBaseUrl = settings.env.ANTHROPIC_BASE_URL ?? null;
       }
       settings.env.ANTHROPIC_BASE_URL = ours;
+      state.proxyUrl = ours;
       proxyOk = true;
     }
   }
@@ -265,7 +293,8 @@ export function installDesktop(): Step {
   value.mcpServers = value.mcpServers || {};
   for (const k of LEGACY_KEYS) delete value.mcpServers[k];
   // GRUG_CLIENT: the chat gets the chat tools (bridge to Code sessions, grug's card), not file tools
-  value.mcpServers.grugbrain = { command: process.execPath, args: [installedCli(), 'mcp'], env: { GRUG_CLIENT: 'claude-desktop' } };
+  delete value.mcpServers.grugbrain; // the name older versions used
+  value.mcpServers[DESKTOP_SERVER] = { command: process.execPath, args: [installedCli(), 'mcp'], env: { GRUG_CLIENT: 'claude-desktop' } };
   const bak = backupFile(file);
   writeJsonAtomic(file, value);
   return { target: 'claude-desktop', ok: true, message: `MCP server added to ${file}${bak ? ` (backup: ${path.basename(bak)})` : ''}. Restart Claude Desktop.` };
@@ -274,6 +303,30 @@ export function installDesktop(): Step {
 function run(cmd: string, args: string[]): boolean {
   const r = spawnSync(cmd, args, { stdio: 'ignore', timeout: 15000 });
   return r.status === 0;
+}
+
+// run with `node -e`: installService is synchronous and proxyHealth is not
+const HEALTH_PROBE = `require('http').get({host:'127.0.0.1',port:+process.argv[1],path:'/__grug/health',timeout:2000},(r)=>{let b='';r.on('data',(d)=>(b+=d)).on('end',()=>{let ok=false;try{ok=JSON.parse(b).name==='grugbrain'}catch{}process.exit(ok?0:1)})}).on('error',()=>process.exit(1)).on('timeout',()=>process.exit(1))`;
+
+/** Stop a daemon started outside the service (by hand, a hook, the old version): it holds the port with old code. */
+function stopStrayDaemon(): void {
+  let pid = 0;
+  try {
+    pid = Number(fs.readFileSync(paths.pid(), 'utf8'));
+  } catch {
+    return;
+  }
+  // the health check guards against a stale pid file whose number now belongs to someone else
+  if (!(pid > 1) || pid === process.pid || !run(process.execPath, ['-e', HEALTH_PROBE, String(loadConfig().port)])) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+    for (let i = 0; i < 20; i++) {
+      process.kill(pid, 0); // throws once it is gone and the port is free
+      run('sleep', ['0.25']);
+    }
+  } catch {
+    /* gone */
+  }
 }
 
 export function installService(): Step {
@@ -286,7 +339,7 @@ export function installService(): Step {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${SERVICE_LABEL}</string>
-  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${installedCli()}</string><string>daemon</string></array>
+  <key>ProgramArguments</key><array><string>${process.execPath}</string><string>${installedCli()}</string><string>daemon</string><string>--service</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
@@ -302,6 +355,7 @@ export function installService(): Step {
     // bootout returns before launchd has removed the job (a busy daemon can take seconds to die), and bootstrap
     // fails while it is still there: 2.35.2's update left the service unloaded and the proxy down (2026-12-14).
     for (let i = 0; i < 40 && run('launchctl', ['print', target]); i++) run('sleep', ['0.25']);
+    stopStrayDaemon();
     let ok = false;
     for (let i = 0; i < 5 && !ok; i++) {
       if (i) run('sleep', ['1']);
@@ -317,7 +371,7 @@ export function installService(): Step {
 Description=grugbrain token saver daemon
 
 [Service]
-ExecStart=${q(process.execPath)} ${q(installedCli())} daemon
+ExecStart=${q(process.execPath)} ${q(installedCli())} daemon --service
 Restart=always
 RestartSec=3
 ${Object.entries(env).map(([k, v]) => `Environment=${k}=${v}`).join('\n')}
@@ -326,7 +380,9 @@ ${Object.entries(env).map(([k, v]) => `Environment=${k}=${v}`).join('\n')}
 WantedBy=default.target
 `;
     writeFileAtomic(systemdUnitPath(), unit);
-    const ok = run('systemctl', ['--user', 'daemon-reload']) && run('systemctl', ['--user', 'enable', '--now', 'grugbrain.service']);
+    let ok = run('systemctl', ['--user', 'daemon-reload']);
+    stopStrayDaemon(); // the unit's own old process too: Restart=always brings it back on the new code
+    ok = ok && run('systemctl', ['--user', 'enable', '--now', 'grugbrain.service']);
     state.service = ok ? 'systemd' : 'none';
     writeJsonAtomic(statePath(), state);
     return { target: 'service', ok, message: ok ? 'systemd --user service enabled' : 'systemd unavailable; the daemon will be started on demand by the SessionStart hook.' };
@@ -484,13 +540,38 @@ export function commandStatus(): 'on-path' | 'rc' | 'missing' {
   return 'missing';
 }
 
+const configStep = (error: string): Step => ({
+  target: 'config',
+  ok: false,
+  message: `${paths.config()} does not parse (${error}). Fix or delete it, then re-run install. Hooks and settings were left as they are.`
+});
+
+/** Installs made before the choices were saved: read what was declined from what they left behind. */
+function inferOptions(state: InstallState): InstallOptions {
+  if (!state.installedAt) return {};
+  const out: InstallOptions = {};
+  if (state.proxyInstalled === false) out.proxy = false;
+  if (!state.service) out.service = false;
+  const desk = readJson(claudeDesktopConfigPath());
+  if (desk.ok && !hasDesktopServer(desk.value)) out.desktop = false;
+  return out;
+}
+
+/** An option left undefined keeps what the last install chose (all on the first time). */
 export function install(opts: InstallOptions = {}): Step[] {
-  const o = { code: true, desktop: true, proxy: true, service: true, platforms: true, ...opts };
+  const before = loadState();
+  const o: Required<InstallOptions> = { code: true, desktop: true, proxy: true, service: true, platforms: true, ...(before.options ?? inferOptions(before)) };
+  const keys = Object.keys(o) as (keyof InstallOptions)[];
+  for (const k of keys) o[k] = opts[k] ?? o[k];
+  const kept = keys.filter((k) => !o[k] && opts[k] === undefined);
   ensureDir(paths.home());
-  const cfg = loadConfig();
-  saveConfig(cfg); // materialize defaults so `grug config` shows them
   const steps: Step[] = [copyApp()];
   if (!steps[0].ok) return steps;
+  const broken = configError();
+  if (broken) return [...steps, configStep(broken)];
+  saveConfig(loadSavedConfig()); // shrinks an old full dump to the user's own choices
+  if (kept.length)
+    steps.push({ target: 'options', ok: true, message: `Left out as chosen before: ${kept.join(', ')}. To add: grug install ${kept.map((k) => `--${k}`).join(' ')}` });
   if (o.code) steps.push(...installClaudeCode(o.proxy));
   if (o.desktop) steps.push(installDesktop());
   if (o.service) steps.push(installService());
@@ -500,6 +581,7 @@ export function install(opts: InstallOptions = {}): Step[] {
   state.installedAt = new Date().toISOString();
   state.node = process.execPath;
   state.cli = installedCli();
+  state.options = o;
   writeJsonAtomic(statePath(), state);
   recordActivity({ kind: 'install', msg: `Installed: ${steps.filter((s) => s.ok).map((s) => s.target).join(', ')}` });
   return steps;
@@ -511,10 +593,13 @@ export function uninstall(purge = false): Step[] {
   const cfg = loadConfig();
 
   const code = claudeCodeSettingsPath();
+  let skippedSettings = false;
   if (fs.existsSync(code)) {
     const { value, step } = openConfig(code);
-    if (step) steps.push(step);
-    else {
+    if (step) {
+      skippedSettings = true; // still to be restored: keep what we remember
+      steps.push(step);
+    } else {
       value.hooks = stripOurHooks(value.hooks);
       if (!Object.keys(value.hooks).length) delete value.hooks;
       removeTuning(value, state);
@@ -524,7 +609,7 @@ export function uninstall(purge = false): Step[] {
         if (state.prevStatusLine) value.statusLine = state.prevStatusLine;
         else delete value.statusLine;
       }
-      if (value.env && value.env.ANTHROPIC_BASE_URL === `http://127.0.0.1:${cfg.port}`) {
+      if (value.env && [`http://127.0.0.1:${cfg.port}`, state.proxyUrl].includes(value.env.ANTHROPIC_BASE_URL ?? '')) {
         if (state.prevBaseUrl) value.env.ANTHROPIC_BASE_URL = state.prevBaseUrl;
         else delete value.env.ANTHROPIC_BASE_URL;
         if (!Object.keys(value.env).length) delete value.env;
@@ -554,7 +639,7 @@ export function uninstall(purge = false): Step[] {
     const { value, step } = openConfig(desk);
     if (step) steps.push(step);
     else if (value.mcpServers) {
-      for (const k of ['grugbrain', ...LEGACY_KEYS]) delete value.mcpServers[k];
+      for (const k of ['grugbrain', DESKTOP_SERVER, ...LEGACY_KEYS]) delete value.mcpServers[k];
       backupFile(desk);
       writeJsonAtomic(desk, value);
       steps.push({ target: 'claude-desktop', ok: true, message: `Removed from ${desk}` });
@@ -576,6 +661,11 @@ export function uninstall(purge = false): Step[] {
     if (pid) process.kill(pid, 'SIGTERM');
   } catch {
     /* not running */
+  }
+  // Restored (or nothing to restore into): forget it, or a later uninstall puts stale values over the user's own.
+  if (!purge && !skippedSettings && fs.existsSync(statePath())) {
+    for (const k of ['installedAt', 'prevStatusLine', 'prevBaseUrl', 'proxyInstalled', 'proxyUrl', 'tuning', 'service', 'options'] as const) delete state[k];
+    writeJsonAtomic(statePath(), state);
   }
   if (purge) {
     fs.rmSync(paths.home(), { recursive: true, force: true });
@@ -613,7 +703,7 @@ export function health(): Health {
     nodeExists: !!state.node && fs.existsSync(state.node),
     hooks,
     proxyConfigured: s.env?.ANTHROPIC_BASE_URL === `http://127.0.0.1:${cfg.port}`,
-    desktopMcp: !!(desk.ok && desk.value?.mcpServers?.grugbrain),
+    desktopMcp: !!(desk.ok && hasDesktopServer(desk.value)),
     codeMcp: !!(user.ok && user.value?.mcpServers?.grugbrain),
     statusLine: JSON.stringify(s.statusLine || {}).includes(MARK),
     service: state.service || 'none',
@@ -635,8 +725,12 @@ export interface Broken {
 
 function firstToken(cmd: string): string {
   const t = cmd.trim();
-  const m = t.match(/^'([^']*)'|^"((?:[^"\\]|\\.)*)"|^(\S+)/);
-  return m ? m[1] ?? m[2] ?? m[3] ?? '' : '';
+  // unquoted: a shell word ends at a space or a metacharacter, unless escaped
+  const m = t.match(/^'([^']*)'|^"((?:[^"\\]|\\.)*)"|^((?:\\[ '"()&\\]|[^\s;&|<>])+)/);
+  if (!m) return '';
+  // only these escapes are undone, and none on Windows, where `\\server` is part of the path
+  const bare = process.platform === 'win32' ? m[3] : m[3]?.replace(/\\([ '"()&\\])/g, '$1');
+  return m[1] ?? m[2] ?? bare ?? '';
 }
 
 function expandHome(p: string): string {
@@ -646,7 +740,8 @@ function expandHome(p: string): string {
 /** Command whose program is an absolute path that no longer exists (tool was uninstalled). */
 export function missingProgram(cmd: string): boolean {
   const prog = expandHome(firstToken(cmd || ''));
-  return !!prog && path.isAbsolute(prog) && !fs.existsSync(prog);
+  // a path still holding shell syntax cannot be checked, so it is never called missing
+  return !!prog && !/[$`]/.test(prog) && path.isAbsolute(prog) && !fs.existsSync(prog);
 }
 
 export function brokenIntegrations(): Broken[] {
@@ -737,6 +832,17 @@ function wanted(cfg: ReturnType<typeof loadConfig>): Record<string, any> {
   };
 }
 
+/** A list the user edits too: only ever add or drop grug's own dir, never restore an old value over theirs. */
+function setPluginDirs(settings: any, add?: string): void {
+  const t = TUNING.CLAUDE_CODE_PLUGIN_DIRS;
+  const cur = t.get(settings);
+  if (cur === undefined && !add) return;
+  const next = String(cur ?? '').split(path.delimiter).filter((d) => d && d !== pluginDir());
+  if (add) next.push(add);
+  if (next.length) t.set(settings, next.join(path.delimiter));
+  else t.del(settings);
+}
+
 /** Write grug-managed Claude Code settings; remember what was there before so it can be restored. */
 export function applyTuning(settings: any, cfg: ReturnType<typeof loadConfig>, state: InstallState): void {
   state.tuning = state.tuning || {};
@@ -745,12 +851,11 @@ export function applyTuning(settings: any, cfg: ReturnType<typeof loadConfig>, s
     const rec = state.tuning[key];
     if (value !== undefined) {
       if (!rec?.managed) state.tuning[key] = { managed: true, prev: t.get(settings) ?? null };
-      if (key === 'CLAUDE_CODE_PLUGIN_DIRS') {
-        const own = String(rec?.managed ? rec.prev ?? '' : t.get(settings) ?? '').split(path.delimiter).filter((d) => d && d !== value);
-        t.set(settings, [...own, value].join(path.delimiter));
-      } else t.set(settings, value);
+      if (key === 'CLAUDE_CODE_PLUGIN_DIRS') setPluginDirs(settings, value);
+      else t.set(settings, value);
     } else if (rec?.managed) {
-      if (rec.prev === null || rec.prev === undefined) t.del(settings);
+      if (key === 'CLAUDE_CODE_PLUGIN_DIRS') setPluginDirs(settings);
+      else if (rec.prev === null || rec.prev === undefined) t.del(settings);
       else t.set(settings, rec.prev);
       state.tuning[key] = { managed: false, prev: null };
     }
@@ -760,7 +865,8 @@ export function applyTuning(settings: any, cfg: ReturnType<typeof loadConfig>, s
 function removeTuning(settings: any, state: InstallState): void {
   for (const [key, rec] of Object.entries(state.tuning || {})) {
     if (!rec.managed) continue;
-    if (rec.prev === null || rec.prev === undefined) TUNING[key].del(settings);
+    if (key === 'CLAUDE_CODE_PLUGIN_DIRS') setPluginDirs(settings);
+    else if (rec.prev === null || rec.prev === undefined) TUNING[key].del(settings);
     else TUNING[key].set(settings, rec.prev);
   }
   state.tuning = {};

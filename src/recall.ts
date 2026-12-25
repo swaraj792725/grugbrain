@@ -8,7 +8,7 @@
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { GrugConfig, paths } from './config.js';
-import { BufferEvent, loadMemory, MemNode, projectKey, projectNodes, readBuffer, score, similarity } from './memory/store.js';
+import { BufferEvent, isJunkNote, loadMemory, MemNode, projectKey, projectNodes, readBuffer, score, similarity } from './memory/store.js';
 import { excerpt, historyHits, ago } from './history.js';
 import { relevantCode } from './graph.js';
 import { loadTune } from './recalltune.js';
@@ -114,7 +114,7 @@ export function autoRecall(opts: {
     const project = projectKey(cwd);
     const global = projectKey(path.join(paths.home(), 'global'));
     const nodes = [...projectNodes(db, project), ...(global !== project ? projectNodes(db, global).filter((n) => n.type === 'note') : [])].filter(
-      (n) => n.type === 'note' || n.type === 'session' || n.type === 'digest'
+      (n) => (n.type === 'note' && !isJunkNote(n)) || n.type === 'session' || n.type === 'digest'
     );
     const weights = nodes.map((n) => {
       const base = n.type === 'note' ? (n.data?.pinned ? 2.2 : n.data?.kind === 'preference' ? 2 : 1.8) : n.type === 'session' ? 1 : 0.8;

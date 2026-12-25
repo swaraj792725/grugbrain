@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ensureDir, loadConfig, paths } from './config.js';
+import { loadConfig, paths, writeJsonAtomic } from './config.js';
 import { coldCacheCost, contextSize, costPerReply } from './handoff.js';
 import { computeSavings } from './savings.js';
 import { readActivity } from './stats.js';
@@ -60,6 +60,8 @@ export function composeLine(o: {
   tips: boolean;
   now: number;
   savedPct?: number;
+  /** The saving is mostly worked out, not measured: say "est.". */
+  estimated?: boolean;
   /** Hide the `saved ~N%` tag: the panel row shows it as a bar instead. */
   noSaved?: boolean;
 }): string {
@@ -85,7 +87,7 @@ export function composeLine(o: {
     const tips = TIPS.filter((t) => !(t.includes('/model sonnet') && /sonnet|haiku/i.test(o.model)));
     parts.push(dim(tips[Math.floor(o.now / 25000) % tips.length]));
   }
-  if (!o.noSaved && o.savedPct !== undefined && o.savedPct > 0) parts.push(green(`saved ~${Math.round(o.savedPct * 100)}%`));
+  if (!o.noSaved && o.savedPct !== undefined && o.savedPct > 0) parts.push(green(`saved ~${Math.round(o.savedPct * 100)}%${o.estimated ? ' est.' : ''}`));
   return `${orange(GRUG_FACE)} ${parts.join(dim(' │ '))}`;
 }
 
@@ -93,29 +95,32 @@ export interface SavedNow {
   pct: number;
   netUsd: number;
   spendUsd: number;
+  estimated?: boolean;
   last?: { ts: number; msg: string };
 }
+
+/** The figure is a 7-day total, so it moves slowly; recomputing it parses megabytes of logs. */
+const SAVED_TTL_MS = 10 * 60000;
 
 export function cachedSaved(now: number): SavedNow | undefined {
   const file = path.join(paths.cache(), 'statusline.json');
   try {
     const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (now - j.ts < 60000 && typeof j.netUsd === 'number') return j;
+    if (now - j.ts < SAVED_TTL_MS && typeof j.netUsd === 'number') return j;
   } catch {
     /* recompute */
   }
   try {
     const sv = computeSavings(now - 7 * 86400000);
-    const v: SavedNow & { ts: number } = { ts: now, pct: sv.pct, netUsd: sv.netUsd, spendUsd: sv.spendUsd };
-    ensureDir(paths.cache());
-    fs.writeFileSync(file, JSON.stringify(v));
+    const v: SavedNow & { ts: number } = { ts: now, pct: sv.pct, netUsd: sv.netUsd, spendUsd: sv.spendUsd, estimated: sv.estimated };
+    writeJsonAtomic(file, v);
     return v;
   } catch {
     return undefined;
   }
 }
 
-/** Latest grug action in the last 45 s (cheap: tail of the activity log). */
+/** Latest grug action in the last 45 s (cheap: readActivity reads only the log's tail for this few rows). */
 export function lastAction(now: number): { ts: number; msg: string; kind: string } | undefined {
   try {
     const a = readActivity(20).filter((x) => now - x.ts < 45000).pop();
@@ -147,6 +152,7 @@ export function composePanel(o: {
   active: boolean;
   savedPct?: number;
   netUsd?: number;
+  estimated?: boolean;
   tokens: number;
   limit: number;
   recent?: { ts: number; msg: string };
@@ -158,7 +164,7 @@ export function composePanel(o: {
   const state = o.active ? cyan(`${SPIN[f % SPIN.length]} working`) : dim('○ idle');
   const parts = [`${state} ${o.active ? cyan(pulse) : pulse}`];
   const pct = o.savedPct ?? 0;
-  parts.push(`${dim('saved')} ${colored(pct, 10, green)} ${green(`~${Math.round(pct * 100)}%`)}${o.netUsd && o.netUsd >= 0.01 ? dim(` (${usd(o.netUsd)}/7d)`) : ''}`);
+  parts.push(`${dim('saved')} ${colored(pct, 10, green)} ${green(`~${Math.round(pct * 100)}%${o.estimated ? ' est.' : ''}`)}${o.netUsd && o.netUsd >= 0.01 ? dim(` (${usd(o.netUsd)}/7d)`) : ''}`);
   if (o.tokens > 0 && o.limit > 0) {
     const fr = o.tokens / o.limit;
     const col = fr >= 1.2 ? red : fr >= 1 ? yellow : green;
@@ -198,6 +204,7 @@ export function renderStatusLine(raw: string, now = Date.now()): string {
       tips: cfg.statusLine.tips,
       now,
       savedPct: saved?.pct,
+      estimated: saved?.estimated,
       noSaved: cfg.statusLine.panel
     });
     if (cfg.statusLine.panel) {
@@ -213,6 +220,7 @@ export function renderStatusLine(raw: string, now = Date.now()): string {
         active: now - mtime < 6000,
         savedPct: saved?.pct,
         netUsd: saved?.netUsd,
+        estimated: saved?.estimated,
         tokens: cs.tokens,
         limit,
         recent: lastAction(now)
@@ -235,6 +243,7 @@ function plainBar(frac: number, width: number): string {
 export function composeAppLine(o: {
   savedPct?: number;
   netUsd?: number;
+  estimated?: boolean;
   tokens: number;
   limit: number;
   recent?: string;
@@ -242,7 +251,7 @@ export function composeAppLine(o: {
   const parts = [`${GRUG_FACE} grug`];
   if (o.savedPct !== undefined) {
     const pct = Math.round(o.savedPct * 100);
-    parts.push(`saved ${plainBar(o.savedPct, 10)} ~${pct}% (7d overall${o.netUsd && o.netUsd >= 0.01 ? `, ${usd(o.netUsd)}` : ''})`);
+    parts.push(`saved ${plainBar(o.savedPct, 10)} ~${pct}%${o.estimated ? ' est.' : ''} (7d overall${o.netUsd && o.netUsd >= 0.01 ? `, ${usd(o.netUsd)}` : ''})`);
   }
   if (o.tokens > 0 && o.limit > 0) {
     const fr = o.tokens / o.limit;
@@ -262,7 +271,7 @@ export function appSummaryLine(transcriptPath: string | undefined, now = Date.no
     const limit = alertLimit(cfg);
     const recent = lastAction(now)?.msg;
     if (!(saved && saved.pct > 0) && !cs.tokens) return `${GRUG_FACE} grug │ on and watching │ nothing saved yet this week, it fills in as you work`;
-    return composeAppLine({ savedPct: saved?.pct, netUsd: saved?.netUsd, tokens: cs.tokens, limit, recent });
+    return composeAppLine({ savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, tokens: cs.tokens, limit, recent });
   } catch {
     return undefined;
   }
@@ -271,6 +280,8 @@ export function appSummaryLine(transcriptPath: string | undefined, now = Date.no
 export interface AppStatus {
   savedPct?: number;
   netUsd?: number;
+  /** savedPct/netUsd are mostly worked out, not measured: print "est." next to them. */
+  estimated?: boolean;
   tokens: number;
   limit: number;
   idleMs: number;
@@ -298,7 +309,7 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
   const saved = cachedSaved(now);
   if (start) {
     const grug = grugScene({ alerts: [], idleMs: Infinity, savedPct: saved?.pct, netUsd: saved?.netUsd, from: 'sleep' });
-    return { savedPct: saved?.pct, netUsd: saved?.netUsd, tokens: 0, limit: alertLimit(cfg), idleMs: 0, alerts: [], grug };
+    return { savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, tokens: 0, limit: alertLimit(cfg), idleMs: 0, alerts: [], grug };
   }
   const cs = contextSize(transcriptPath);
   const limit = alertLimit(cfg);
@@ -313,5 +324,5 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
     ? modelNotice(cfg, sidOf(transcriptPath), cs.model, cs.tokens, now) || compactNotice(cfg, sidOf(transcriptPath), cs.model, now, compactFigures())
     : undefined;
   if (note) alerts.unshift(note);
-  return { savedPct: saved?.pct, netUsd: saved?.netUsd, tokens: cs.tokens, limit, idleMs, recent: last?.msg, alerts, grug };
+  return { savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, tokens: cs.tokens, limit, idleMs, recent: last?.msg, alerts, grug };
 }

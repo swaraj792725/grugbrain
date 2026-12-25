@@ -5,7 +5,8 @@
  * so auto-recall has good material later.
  */
 
-import { similarity } from './memory/store.js';
+import { isJunkNote, similarity } from './memory/store.js';
+import { isSynthetic } from './synthetic.js';
 import { quotedOnly, transcriptEntriesFrom } from './handoff.js';
 
 export type FactKind = 'decision' | 'cause' | 'preference' | 'command';
@@ -31,6 +32,12 @@ function textOf(content: any): string {
   return content.filter((b: any) => b?.type === 'text' && b.text).map((b: any) => b.text).join('\n');
 }
 
+/** A "user" turn nobody typed: a compaction summary, a task or CI notice, hook feedback. Its "Don't ..." lines are not the user's rules. */
+export function isSystemEntry(entry: any, text: string): boolean {
+  if (entry?.isCompactSummary || entry?.origin?.kind === 'task-notification') return true;
+  return isSynthetic(text) || /^\s*(?:Stop hook feedback|<artifact-)/i.test(text);
+}
+
 function sentences(text: string): string[] {
   const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/`/g, '');
   const out: string[] = [];
@@ -43,6 +50,14 @@ function sentences(text: string): string[] {
 
 function stripCd(cmd: string): string {
   return cmd.replace(/^\s*cd\s+[^&;]+&&\s*/, '').trim();
+}
+
+/** The command without its pipes and redirects ("npm test 2>&1 | tail -5" -> "npm test"); '' for a ';' chain. */
+function bareCmd(cmd: string): string {
+  const mask = cmd.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (q) => '_'.repeat(q.length)); // quoted | > ; are arguments
+  if (mask.includes(';')) return '';
+  const cut = mask.search(/\s*(?:\||(?:(?<=\s)\d|&)?>|<)/);
+  return (cut < 0 ? cmd : cmd.slice(0, cut)).trim();
 }
 
 export interface FactScan {
@@ -94,11 +109,12 @@ export function scanFacts(transcriptPath: string | undefined, offset = 0, failed
           }
         }
       }
-      const t = textOf(c);
-      if (!t || NOISE.test(t) || /^\s*(?:grug\s+)?remember\b/i.test(t)) return;
+      // Block by block: the app can put its own notes beside what the user typed.
+      const t = textOf(Array.isArray(c) ? c.filter((b: any) => !isSynthetic(b?.text)) : c);
+      if (!t || isSystemEntry(e, t) || NOISE.test(t) || /^\s*(?:grug\s+)?remember\b/i.test(t)) return;
       for (const line of t.split(/\n+/)) {
         const s = line.trim();
-        if (s.length >= 15 && s.length <= 200 && PREFERENCE.test(s) && !s.endsWith('?') && !SECRET.test(s)) push('preference', `User preference: ${s}`, ts);
+        if (s.length >= 15 && s.length <= 200 && PREFERENCE.test(s) && !s.endsWith('?') && !SECRET.test(s) && !isJunkNote({ label: `User preference: ${s}` })) push('preference', `User preference: ${s}`, ts);
       }
       return;
     }
@@ -106,7 +122,7 @@ export function scanFacts(transcriptPath: string | undefined, offset = 0, failed
     if (Array.isArray(c)) {
       for (const b of c) {
         if (b?.type !== 'tool_use' || b.name !== 'Bash' || typeof b.input?.command !== 'string') continue;
-        const cmd = stripCd(b.input.command);
+        const cmd = bareCmd(stripCd(b.input.command));
         if (cmd.length <= 120 && !cmd.includes('\n') && PROJECT_CMD.test(cmd) && !SECRET.test(cmd)) pendingCmd.set(b.id, cmd);
       }
     }

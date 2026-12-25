@@ -13,8 +13,10 @@ import * as path from 'node:path';
 import { paths, readJson, writeJsonAtomic } from './config.js';
 import { projectKey, readBuffer, similarity } from './memory/store.js';
 import { isTrivialPrompt } from './relevance.js';
-import { estimateTokens, priceFor, CACHE_READ_MULT, CACHE_WRITE_MULT, CACHE_WRITE_1H_MULT } from './tokens.js';
+import { estimateTokens, priceFor, cacheReadMult, contextTokensOf, normalizeUsage, CACHE_WRITE_MULT, CACHE_WRITE_1H_MULT } from './tokens.js';
 import { parseEntry } from './privacy.js';
+import { isSynthetic } from './synthetic.js';
+import { contentTokens } from './ctxbreak.js';
 
 export interface Handoff {
   ts: number;
@@ -23,9 +25,19 @@ export interface Handoff {
   contextTokens: number;
   text: string;
   consumedBy?: string;
+  /** Why it was written (clear, end, pre-compact, idle, context alert): says whether the chat is over. */
+  reason?: string;
 }
 
-const file = (project: string) => path.join(paths.home(), 'handoffs', `${project.replace(/[^\w.~-]/g, '_')}.json`);
+const safe = (s: string) => s.replace(/[^\w.~-]/g, '_');
+/** One handoff per session: parallel chats in a project must not overwrite each other's. */
+const projectDir = (project: string) => path.join(paths.home(), 'handoffs', safe(project));
+const file = (project: string, sessionId: string) => path.join(projectDir(project), `${safe(sessionId)}.json`);
+/** The single per-project file of older versions; still read. */
+const legacyFile = (project: string) => path.join(paths.home(), 'handoffs', `${safe(project)}.json`);
+/** A session with no end and an event this recent is taken to be still running. */
+const LIVE_MS = 5 * 60000;
+const PRUNE_MS = 14 * 86400000;
 
 export function readTail(p: string, bytes: number): string {
   try {
@@ -125,35 +137,40 @@ export function contextSize(transcriptPath?: string): ContextSize {
 function computeContextSize(transcriptPath?: string): ContextSize {
   const es = transcriptEntries(transcriptPath, 2 * 1024 * 1024);
   // Did any recent reply write the 1-hour cache tier? Then an idle gap under an hour keeps the cache warm.
-  const oneHourCache = es.some((e) => e?.type === 'assistant' && (e.message?.usage?.cache_creation?.ephemeral_1h_input_tokens || 0) > 0);
+  const oneHourCache = es.some((e) => e?.type === 'assistant' && (normalizeUsage(e.message?.usage).cache_creation?.ephemeral_1h_input_tokens || 0) > 0);
   let pending = 0; // tool results / prompts added after the last reply (not in any usage yet)
   for (let i = es.length - 1; i >= 0; i--) {
     const e = es[i];
     const m = e?.message;
     if (e?.isSidechain) continue;
     if (e?.type === 'assistant' && m?.usage) {
-      const u = m.usage;
+      const ctx = contextTokensOf(m.usage);
+      // An API-error entry ('<synthetic>', all zero) is not a reply: the context is still the earlier one's.
+      if (m.model === '<synthetic>' || !ctx) continue;
+      const u = normalizeUsage(m.usage);
+      // Rebuilt totals sum every sampling step; only the last step's output is not in the context yet.
+      const out = u === m.usage ? u.output_tokens : u.iterations?.filter((s) => !s.type || s.type === 'message').pop()?.output_tokens;
       return {
-        tokens: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.output_tokens || 0) + pending,
+        tokens: ctx + (out || 0) + pending,
         model: m.model || '',
         lastReplyTs: Date.parse(e.timestamp) || 0,
         oneHourCache
       };
     }
-    if (e?.type === 'user' && m?.content) pending += estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify(m.content));
+    if (e?.type === 'user' && m?.content) pending += contentTokens(m.content);
   }
   return { tokens: pending, model: '', lastReplyTs: 0, oneHourCache };
 }
 
 /** Rough $ per reply at this context size (mostly cache reads) — shown to the user only. */
 export function costPerReply(tokens: number, model: string): number {
-  return (tokens * priceFor(model).input * CACHE_READ_MULT) / 1e6;
+  return (tokens * priceFor(model).input * cacheReadMult(model)) / 1e6;
 }
 
 /** What an idle gap costs: the reply after the cache expired re-writes the whole context instead of reading it. */
 export function coldCacheCost(tokens: number, model: string, oneHour: boolean): { cold: number; warm: number } {
   const p = priceFor(model).input;
-  return { cold: (tokens * p * (oneHour ? CACHE_WRITE_1H_MULT : CACHE_WRITE_MULT)) / 1e6, warm: (tokens * p * CACHE_READ_MULT) / 1e6 };
+  return { cold: (tokens * p * (oneHour ? CACHE_WRITE_1H_MULT : CACHE_WRITE_MULT)) / 1e6, warm: (tokens * p * cacheReadMult(model)) / 1e6 };
 }
 
 function oneLine(s: string, n: number): string {
@@ -242,10 +259,10 @@ const PROMPT_NOISE = /^\s*(\[grugbrain|<system-reminder>|<command-|<local-comman
 function isPromptEntry(e: any): boolean {
   if (e?.type !== 'user' || e.isMeta) return false;
   const c = e.message?.content;
-  if (typeof c === 'string') return c.trim() !== '' && !PROMPT_NOISE.test(c);
+  if (typeof c === 'string') return c.trim() !== '' && !PROMPT_NOISE.test(c) && !isSynthetic(c);
   if (!Array.isArray(c) || c.some((b: any) => b?.type === 'tool_result')) return false;
   const t = c.filter((b: any) => b?.type === 'text' && b.text).map((b: any) => b.text).join('\n');
-  return t.trim() !== '' && !PROMPT_NOISE.test(t);
+  return t.trim() !== '' && !PROMPT_NOISE.test(t) && !isSynthetic(t);
 }
 
 /**
@@ -301,6 +318,8 @@ function openTodos(es: any[]): string[] {
 
 // A check is a command that starts with a test/build/lint tool (not one that merely mentions it in a message).
 const CHECK_START = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|lint|typecheck|check)\b|npx\s+(?:vitest|jest|tsc|eslint)\b|vitest\b|jest\b|pytest\b|tox\b|ruff\b|mypy\b|cargo\s+(?:test|build|clippy)\b|go\s+(?:test|build|vet)\b|tsc\b|make\b|gradle\b|\.\/gradlew\b|mvn\b|dotnet\s+(?:test|build)\b)/;
+// Tool results that are not the command's output: it is still running, or it never ran.
+const NO_VERDICT = /^\s*(?:<tool_use_error>)?(?:Command (?:running in background|was (?:manually )?backgrounded|blocked)|The user doesn't want to (?:proceed|take this action)|Permission to use \w+ .*denied|PreToolUse:\w+ hook (?:error|blocking)|\[Request interrupted)/;
 const FAIL_OUT = /\b(exit code [1-9]|command failed|npm ERR!|FAILED|FAIL\b|error TS\d+|Traceback \(most recent|panic:|\d+ failed)/;
 const PASS_LINE = /\b(\d+\s+(?:passed|passing)|Tests?\s+.*passed|test result: ok|build succeeded|0 errors|All checks passed|ok\s+\S+\s+[\d.]+s)\b/i;
 
@@ -334,12 +353,13 @@ export function lastCheck(es: any[], editTimes: number[] = [], dirtyMtimes: numb
     if (!Array.isArray(c)) continue;
     for (const b of c) {
       if (e.type === 'assistant' && b?.type === 'tool_use' && b.name === 'Bash' && typeof b.input?.command === 'string') {
-        const seg = checkSegment(b.input.command);
+        const seg = b.input.run_in_background ? null : checkSegment(b.input.command);
         if (seg) pending.set(b.id, seg);
       } else if (e.type === 'user' && b?.type === 'tool_result' && pending.has(b.tool_use_id)) {
         const cmd = pending.get(b.tool_use_id)!;
         pending.delete(b.tool_use_id);
         const out = resultText(b.content);
+        if (NO_VERDICT.test(out)) continue; // the previous real verdict stands
         const lines = out.split('\n').map((l) => l.trim()).filter(Boolean);
         const failing = (l: string) => FAIL_OUT.test(l.replace(/\b0 failed\b/gi, ''));
         const bad = b.is_error === true || failing(out);
@@ -509,7 +529,8 @@ interface Block {
 
 export function buildHandoff(sessionId: string, transcriptPath: string | undefined, cwd: string, maxTokens = 1200, withGit = true): Handoff | null {
   const buf = readBuffer(sessionId);
-  const prompts = buf.filter((e) => e.t === 'prompt') as Array<{ t: 'prompt'; ts: number; text: string }>;
+  // Buffers written before system turns were told apart hold them as prompts: never a goal or a request.
+  const prompts = (buf.filter((e) => e.t === 'prompt') as Array<{ t: 'prompt'; ts: number; text: string }>).filter((p) => !isSynthetic(p.text));
   const es = transcriptEntries(transcriptPath);
   const timed = es
     .filter((e) => e?.type === 'assistant' && !e.isSidechain)
@@ -635,23 +656,66 @@ export function handoffText(h: Handoff, now = Date.now()): string {
   return first.replace(/\]$/, ` Saved ${ago} ago: git and check status below may have changed since.]`) + rest;
 }
 
-export function saveHandoff(h: Handoff): void {
-  writeJsonAtomic(file(h.project), h);
+export function saveHandoff(h: Handoff, reason?: string): void {
+  writeJsonAtomic(file(h.project, h.sessionId), reason ? { ...h, reason } : h);
+  try {
+    const dir = projectDir(h.project);
+    for (const f of fs.readdirSync(dir)) {
+      const p = path.join(dir, f);
+      if (Date.now() - fs.statSync(p).mtimeMs > PRUNE_MS) fs.unlinkSync(p);
+    }
+  } catch {
+    /* pruning is best-effort */
+  }
+}
+
+function readHandoff(p: string): Handoff | null {
+  const r = readJson<Handoff>(p);
+  return r.ok && r.value?.text ? r.value : null;
+}
+
+/** Every saved handoff of a project with the file it is in, newest first. */
+function handoffsOf(project: string): Array<{ p: string; h: Handoff }> {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(projectDir(project)).filter((f) => f.endsWith('.json'));
+  } catch {
+    /* none yet */
+  }
+  return [...names.map((f) => path.join(projectDir(project), f)), legacyFile(project)]
+    .flatMap((p) => {
+      const h = readHandoff(p);
+      return h ? [{ p, h }] : [];
+    })
+    .sort((a, b) => b.h.ts - a.h.ts);
 }
 
 export function loadHandoff(project: string): Handoff | null {
-  const r = readJson<Handoff>(file(project));
-  return r.ok && r.value?.text ? r.value : null;
+  return handoffsOf(project)[0]?.h || null;
+}
+
+/** Whether the chat that wrote a handoff is over, or still going (then it is not another chat's to take). */
+function sessionState(h: Handoff, now: number): 'ended' | 'live' | 'quiet' {
+  const buf = readBuffer(h.sessionId);
+  const lastOf = (t: string) => buf.map((e) => e.t as string).lastIndexOf(t);
+  if (lastOf('end') > Math.max(lastOf('prompt'), lastOf('start'))) return 'ended';
+  if (/clear|end/i.test(h.reason || '')) return 'ended';
+  return buf.some((e) => now - e.ts < LIVE_MS) ? 'live' : 'quiet';
 }
 
 /** Handoff to inject into a new session: recent, from another session, not already used. */
 export function takeHandoff(project: string, sessionId: string, maxAgeHours: number, afterCompaction = false): Handoff | null {
-  const h = loadHandoff(project);
-  if (!h || h.consumedBy) return null;
-  // A new session takes another session's handoff; a compacted session takes its own.
-  if (!afterCompaction && h.sessionId === sessionId) return null;
-  if (afterCompaction && h.sessionId !== sessionId) return null;
-  if (Date.now() - h.ts > maxAgeHours * 3600 * 1000) return null;
-  saveHandoff({ ...h, consumedBy: sessionId });
-  return h;
+  const now = Date.now();
+  const open = handoffsOf(project).filter(
+    // A new session takes another session's handoff; a compacted session takes its own.
+    ({ h }) => !h.consumedBy && now - h.ts <= maxAgeHours * 3600 * 1000 && (h.sessionId === sessionId) === afterCompaction
+  );
+  let pick = open[0];
+  if (!afterCompaction) {
+    const rated = open.map((c) => ({ ...c, state: sessionState(c.h, now) }));
+    pick = rated.find((c) => c.state === 'ended') || rated.find((c) => c.state === 'quiet')!;
+  }
+  if (!pick) return null;
+  writeJsonAtomic(pick.p, { ...pick.h, consumedBy: sessionId });
+  return pick.h;
 }

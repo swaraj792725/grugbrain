@@ -7,11 +7,10 @@
 
 import * as path from 'node:path';
 import { GrugConfig, paths } from './config.js';
-import { MemNode, appendBuffer, loadMemory, projectKey, projectNodes, readBuffer } from './memory/store.js';
+import { NoteRef, appendBuffer, loadNoteIndex, projectKey, readBuffer } from './memory/store.js';
 import { recordActivity } from './stats.js';
 import { estimateTokens } from './tokens.js';
 
-const KINDS = new Set(['decision', 'cause', 'preference', 'rule', 'fix']);
 const GENERIC_DIRS = new Set(['src', 'lib', 'app', 'test', 'tests', 'dist', 'build', 'index', 'main', 'utils', 'common']);
 
 /** Names that identify a file in prose: its base name (config) and its file name (config.ts). */
@@ -26,7 +25,7 @@ export function fileNeedles(file: string, cwd: string): string[] {
   return out;
 }
 
-function matches(n: MemNode, needles: string[]): boolean {
+function matches(n: NoteRef, needles: string[]): boolean {
   const text = n.label.toLowerCase();
   return needles.some((nd) => new RegExp(`(^|[^a-z0-9_])${nd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(text));
 }
@@ -36,12 +35,10 @@ export function conventionHint(cfg: GrugConfig, sid: string, cwd: string, file: 
   const abs = path.resolve(file);
   if (!abs.startsWith(path.resolve(cwd) + path.sep)) return null;
   const needles = fileNeedles(abs, path.resolve(cwd));
-  const db = loadMemory();
   const project = projectKey(cwd);
   const global = projectKey(path.join(paths.home(), 'global'));
-  const pool = [...projectNodes(db, project), ...(global !== project ? projectNodes(db, global) : [])].filter(
-    (n) => n.type === 'note' && (n.data?.pinned || KINDS.has(String(n.data?.kind || ''))) && matches(n, needles)
-  );
+  // The index, not memory.json: this runs before every edit, and most files have no note.
+  const pool = loadNoteIndex().filter((n) => (n.project === project || n.project === global) && matches(n, needles));
   if (!pool.length) return null;
   const done = new Set<string>();
   for (const e of readBuffer(sid)) {

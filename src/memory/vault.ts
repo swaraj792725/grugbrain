@@ -6,6 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { ensureDir, writeFileAtomic } from '../config.js';
 import { adjacency, MemNode, MemoryDB, neighbors, projectName } from './store.js';
 
@@ -43,7 +44,13 @@ export function exportVault(db: MemoryDB, vaultDir: string, _halfLife?: number):
   ensureDir(root);
   const written = new Set<string>();
   const titles = new Map<string, string>();
-  for (const n of Object.values(db.nodes)) titles.set(n.id, titleOf(n));
+  // Two nodes must never share a file (same date and label, long paths cut alike, A.ts/a.ts on macOS): every
+  // node of a shared name gets an id suffix, so the result does not depend on the order they come in.
+  const fileKey = (n: MemNode) => [safe(projectName(n.project)), folderOf(n), titleOf(n)].join('/').normalize('NFD').toLowerCase();
+  const uses = new Map<string, number>();
+  for (const n of Object.values(db.nodes)) uses.set(fileKey(n), (uses.get(fileKey(n)) || 0) + 1);
+  for (const n of Object.values(db.nodes))
+    titles.set(n.id, uses.get(fileKey(n))! > 1 ? `${titleOf(n)} ${createHash('sha1').update(n.id).digest('hex').slice(0, 6)}` : titleOf(n));
   const adj = adjacency(db);
 
   const write = (rel: string, body: string) => {

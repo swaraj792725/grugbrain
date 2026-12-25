@@ -13,17 +13,33 @@ import { cachedUpdate, checkForUpdate } from './update.js';
 import { recordActivity } from './stats.js';
 import { meterRecent } from './meter.js';
 
-export async function runDaemon(): Promise<void> {
+/**
+ * `service`: started by launchd / systemd, which restarts whatever exits. So when the port is taken
+ * (a daemon started by hand or by a hook), wait and take over instead of returning.
+ */
+export async function runDaemon(opts: { service?: boolean; retryMs?: number } = {}): Promise<void> {
   const cfg = loadConfig();
   ensureDir(paths.home());
 
-  const existing = await proxyHealth(cfg.port);
-  if (existing?.name === 'grugbrain') {
-    console.log(`grugbrain daemon already running on :${cfg.port}`);
-    return;
+  let handle: Awaited<ReturnType<typeof startProxy>>;
+  let waiting = false;
+  for (;;) {
+    const existing = await proxyHealth(cfg.port);
+    if (existing?.name !== 'grugbrain') {
+      try {
+        handle = await startProxy(cfg);
+        break;
+      } catch (err: any) {
+        if (!opts.service || err?.code !== 'EADDRINUSE') throw err;
+      }
+    } else if (!opts.service) {
+      console.log(`grugbrain daemon already running on :${cfg.port}`);
+      return;
+    }
+    if (!waiting) console.log(`[${new Date().toISOString()}] port :${cfg.port} is taken; waiting to take over`); // once: this log grew by 100k lines
+    waiting = true;
+    await new Promise((resolve) => setTimeout(resolve, opts.retryMs ?? 60_000));
   }
-
-  const handle = await startProxy(cfg);
   fs.writeFileSync(paths.pid(), String(process.pid));
   console.log(`[${new Date().toISOString()}] grugbrain daemon up: proxy http://127.0.0.1:${handle.port} -> ${cfg.upstream}`);
 

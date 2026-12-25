@@ -38,6 +38,24 @@ function textOf(c: any): string {
   return c.map((b: any) => (b?.type === 'text' ? b.text || '' : b?.type === 'image' ? '' : typeof b === 'string' ? b : '')).join('\n');
 }
 
+/** Tokens one image block costs in context: by its pixels, not by the length of its base64. */
+function imageBlockTokens(b: any): number {
+  const s = imageSizeOfBase64(b?.source?.data || b?.data || '');
+  return s ? estimateImageTokens(s.w, s.h) : 1500;
+}
+
+/** Estimated tokens of message content, block by block (also inside tool results). */
+export function contentTokens(c: any): number {
+  if (typeof c === 'string') return estimateTokens(c);
+  if (!Array.isArray(c)) return c ? estimateTokens(JSON.stringify(c)) : 0;
+  return c.reduce((n: number, b: any) => {
+    if (b?.type === 'text') return n + estimateTokens(b.text || '');
+    if (b?.type === 'image') return n + imageBlockTokens(b);
+    if (b?.type === 'tool_result') return n + contentTokens(b.content);
+    return n + estimateTokens(JSON.stringify(b ?? ''));
+  }, 0);
+}
+
 export function analyzeTranscript(file: string): Breakdown {
   const out: Breakdown = { total: 0, buckets: [], biggest: [], messages: 0 };
   let text = '';
@@ -92,17 +110,12 @@ export function analyzeTranscript(file: string): Breakdown {
       else if (Array.isArray(c))
         for (const b of c) {
           if (b?.type === 'text') add('your messages', estimateTokens(b.text || ''), ts);
-          else if (b?.type === 'image') {
-            const s = imageSizeOfBase64(b.source?.data || '');
-            add('images', s ? estimateImageTokens(s.w, s.h) : 1500, ts);
-          } else if (b?.type === 'tool_result') {
+          else if (b?.type === 'image') add('images', imageBlockTokens(b), ts);
+          else if (b?.type === 'tool_result') {
             const name = toolName.get(b.tool_use_id) || 'tool';
             const t = textOf(b.content);
             const imgs = Array.isArray(b.content) ? b.content.filter((x: any) => x?.type === 'image') : [];
-            for (const im of imgs) {
-              const s = imageSizeOfBase64(im.source?.data || im.data || '');
-              add('images', s ? estimateImageTokens(s.w, s.h) : 1500, ts);
-            }
+            for (const im of imgs) add('images', imageBlockTokens(im), ts);
             add(`${name} results`, estimateTokens(t), ts, t.replace(/\s+/g, ' ').slice(0, 60));
           }
         }
@@ -159,6 +172,32 @@ export function latestTranscript(cwd?: string): string | null {
         /* vanished */
       }
     }
+  }
+  return best ? best.p : null;
+}
+
+/** Transcript of one session: in the project dir of `cwd` first, else in any project (newest wins). */
+export function transcriptFor(sessionId: string, cwd?: string): string | null {
+  if (!/^[\w-]+$/.test(sessionId)) return null; // an id, never a path
+  const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(userHome(), '.claude'), 'projects');
+  const name = `${sessionId}.jsonl`;
+  if (cwd) {
+    const own = path.join(root, path.resolve(cwd).replace(/[^a-zA-Z0-9-]/g, '-'), name);
+    if (fs.existsSync(own)) return own;
+  }
+  let best: { p: string; m: number } | null = null;
+  try {
+    for (const d of fs.readdirSync(root)) {
+      const p = path.join(root, d, name);
+      try {
+        const m = fs.statSync(p).mtimeMs;
+        if (!best || m > best.m) best = { p, m };
+      } catch {
+        /* not in this project */
+      }
+    }
+  } catch {
+    /* no transcripts */
   }
   return best ? best.p : null;
 }
