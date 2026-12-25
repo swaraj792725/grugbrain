@@ -170,6 +170,7 @@ function bridged(on: On, o: { bridge?: string; env?: Record<string, string> } = 
     clock: mock.clock(on),
     sid: 'sess-1',
     status: {} as any,
+    onWrite: undefined as undefined | ((path: string) => Promise<unknown>),
     drop: undefined as undefined | ((text: string) => 'drop' | 'throw' | undefined),
     files: new Map<string, string>(),
     runs: [] as string[][],
@@ -195,6 +196,7 @@ function bridged(on: On, o: { bridge?: string; env?: Record<string, string> } = 
   on('fs.write', async ($, e) => {
     w.writes.push(e.path)
     w.files.set(e.path, e.text)
+    await w.onWrite?.(e.path)
     return { value: undefined } as any
   })
   on('fs.exists', async ($, e) => ({ value: w.files.has(e.path) }) as any)
@@ -333,4 +335,22 @@ test('an estimated saving says est., and the footer still fits', async () => {
   const longest = line({ savedPct: 1, estimated: true, netUsd: 9999, tokens: 1000000, limit: 1000000, grug: { act: 'work', say: '', short: 'WATCH CLAUDE', frames: [] } })
   expect(longest).toBe('WATCH CLAUDE · 100% saved est. · ctx 1000k')
   expect(longest.length).toBeLessThanOrEqual(45)
+})
+
+test('a message refused while a turn started keeps the session busy', async ($, on) => {
+  const w = bridged(on)
+  w.drop = text => (text.includes('poison') ? 'drop' : undefined)
+  await start($)
+  w.msg('m1', 'poison', 1)
+  // the user's prompt lands between the idle check and the submit
+  w.onWrite = async path => {
+    if (!path.includes('/delivered/')) return
+    w.onWrite = undefined
+    await $.prompt.submit({ text: 'my own prompt' } as any)
+  }
+  await w.clock.advance(5000)
+  expect(w.delivered('m1')).toMatchObject({ failed: true })
+  w.msg('m2', 'later', 2)
+  await w.clock.advance(20000)
+  expect(w.submitted).toEqual(['my own prompt'])
 })

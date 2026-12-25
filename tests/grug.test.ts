@@ -4930,6 +4930,16 @@ describe('app slim (grug-live enforces grug slim in the desktop app)', () => {
     expect(slimText(agents, { plugins: [], skills: [] })).toBe(agents);
   });
 
+  it('defers only a listed tool: placement changes, never the description or the cache', async () => {
+    const { deferAnswer } = await import('../plugin/grug-live/hooks/slim');
+    const answer = { description: 'd' };
+    expect(deferAnswer('CronCreate', answer, ['CronCreate'])).toEqual({ description: 'd', isDeferred: true });
+    expect(deferAnswer('Bash', answer, ['CronCreate'])).toBe(answer);
+    const already = { description: 'd', isDeferred: true };
+    expect(deferAnswer('CronCreate', already, ['CronCreate'])).toBe(already);
+    for (const odd of [undefined, null, 'text', []]) expect(deferAnswer('CronCreate', odd, ['CronCreate'])).toBe(odd);
+  });
+
   it('lists only what grug turned off and settings still has off; the config switch and undo bring it back', async () => {
     const { appSlim } = await import('../src/appslim.js');
     const { saveSlimState } = await import('../src/slim.js');

@@ -6,13 +6,23 @@
  * (tests/) and the plugin share this file.
  */
 
-export type Slim = { plugins: string[]; skills: string[] }
+export type Slim = { plugins: string[]; skills: string[]; tools: string[] }
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** An MCP tool that belongs to a plugin turned off: `mcp__plugin_<name>_<server>__<tool>`. */
 export function offTool(name: string, plugins: readonly string[]): boolean {
   return plugins.some((p) => name.startsWith(`mcp__plugin_${p}_`))
+}
+
+/**
+ * The `tool.describe` answer for a tool grug moves behind ToolSearch. Only the placement changes: never the
+ * description, never `breakPromptCache` (a running chat keeps its warm cache). Anything odd comes back as it is.
+ */
+export function deferAnswer(tool: string, answer: any, tools: readonly string[]): any {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return answer
+  if (!tools.includes(tool) || answer.isDeferred === true) return answer
+  return { ...answer, isDeferred: true }
 }
 
 /** The listing kinds worth rewriting; every other attachment passes as it is. */
@@ -24,7 +34,7 @@ export const SLIM_TYPES = ['skill_listing', 'agent_listing_delta', 'deferred_too
  * the next server heading: `## ` plus one word, `claude.ai <name>` or `plugin:<name>`; other headings are inner ones) and their `plugin:<p>:<server>` names in
  * server lists. Skills grug listed name-only lose their description. Returns the text unchanged when nothing matches.
  */
-export function slimText(text: string, slim: Slim): string {
+export function slimText(text: string, slim: Pick<Slim, 'plugins' | 'skills'>): string {
   if (!text || (!slim.plugins.length && !slim.skills.length)) return text
   const off = slim.plugins.map(esc).join('|')
   const item = off ? new RegExp(`^\\s*- (?:${off}):`) : null

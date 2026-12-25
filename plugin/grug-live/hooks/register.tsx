@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { Status } from '../types'
-import { offTool, slimText, type Slim } from './slim.ts'
+import { deferAnswer, offTool, slimText, type Slim } from './slim.ts'
 
 /** The numbers and grug's scene; the band above the prompt reads it, so a write redraws grug's stage. */
 const statusAtom = atom({ plugin: 'grug-live', key: 'status' } as const, {})
@@ -142,21 +142,70 @@ async function refresh($: any) {
   }
 }
 
-/** What grug's slim turned off (`grug app-slim`), read once per load: the app ignores those settings, so the
- *  tool pool and the listings are trimmed here. Nothing (grug missing, slow, off) = change nothing. */
+/** What grug's slim turned off or defers (`grug app-slim`), loaded once per session: the app ignores those settings,
+ *  so the tool pool and the listings are trimmed here. All chats share one cached tool block, so the plan comes from
+ *  the file grug keeps (<home>/app-slim.json) first: a process spawn that times out would send another block and pay a
+ *  cold cache write. Spawn only when the file is old or absent; an old plan beats none. */
+const PLAN_MAX_AGE_MS = 26 * 3600000
 let slimP: Promise<Slim> | null = null
-function loadSlim($: any): Promise<Slim> {
-  return (slimP ??= (async () => {
+
+function emptyPlan(): Slim {
+  return { plugins: [], skills: [], tools: [] }
+}
+
+function asPlan(j: any): Slim {
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+  return { plugins: list(j?.plugins), skills: list(j?.skills), tools: list(j?.tools) }
+}
+
+async function readPlan($: any): Promise<Slim> {
+  let stale: Slim | null = null
+  try {
+    // not the `off` flag: tools can be listed or described before session.start has set it
+    let dir = ''
     try {
-      if (!argv) argv = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`)).argv
-      const r = await $.process.run([...argv!.slice(0, -1), 'app-slim'], { timeoutMs: 6000 })
-      const j = r.exitCode === 0 ? JSON.parse(r.stdout || '{}') : {}
-      const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
-      return { plugins: list(j.plugins), skills: list(j.skills) }
+      dir = await $.session.cwd()
     } catch {
-      return { plugins: [], skills: [] }
+      /* unknown folder: go by the entrypoint */
     }
-  })())
+    if (await isThrowaway($, dir)) return emptyPlan()
+    const conf = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`))
+    argv ??= conf.argv
+    if (typeof conf.home === 'string' && conf.home) {
+      try {
+        const file = JSON.parse(await $.fs.read(`${conf.home}/app-slim.json`))
+        if (file && typeof file === 'object') {
+          if (typeof file.at === 'number' && Date.now() - file.at < PLAN_MAX_AGE_MS) return asPlan(file)
+          stale = asPlan(file)
+        }
+      } catch {
+        /* not written yet, or half written: ask grug */
+      }
+    }
+    const r = await $.process.run([...argv!.slice(0, -1), 'app-slim'], { timeoutMs: 6000 })
+    if (r.exitCode === 0) {
+      const j = JSON.parse(r.stdout || 'null')
+      if (j && typeof j === 'object') return asPlan(j)
+    }
+  } catch {
+    /* grug missing or slow: the old plan, if any */
+  }
+  return stale ?? emptyPlan()
+}
+
+function loadSlim($: any): Promise<Slim> {
+  return (slimP ??= readPlan($))
+}
+
+/** grug's rarely used tools wait behind ToolSearch: their schemas leave the request every chat starts with. */
+async function describeHook($: any, e: any, next: any) {
+  const r = await next(e)
+  try {
+    const { tools } = await loadSlim($)
+    return deferAnswer(e.tool, r, tools)
+  } catch {
+    return r
+  }
 }
 
 async function slimHook($: any, e: any, next: any) {
@@ -265,9 +314,11 @@ async function pollBridge($: any) {
     const ms = fresh.length ? fresh : [[...all].sort((a, b) => a.tries - b.tries || a.at - b.at)[0]!]
     for (const m of all) if (!ms.includes(m)) seen.delete(`${m.id}.json`)
     let entered = false
+    let was: boolean | undefined // a turn may have started while we were writing: keep its state
     try {
       for (const m of ms) await $.fs.write(`${bridge}/delivered/${m.id}.json`, JSON.stringify({ id: m.id, sid, at: Date.now(), mode: 'turn' }))
       if (!ms[0]!.tries) $.ui.toast(`grug: message from Claude ${ms[0]!.from}`)
+      was = busy
       busy = true
       const r = await $.prompt.submit({ text: ms.map(framed).join('\n\n') })
       entered = r?.drop === undefined // refused without a throw
@@ -275,7 +326,7 @@ async function pollBridge($: any) {
       /* marked failed below */
     }
     if (entered) return
-    busy = false
+    if (was !== undefined) busy = was
     for (const m of ms) {
       // no sid, so the Stop hook answers it with no other turn's reply
       await $.fs.write(`${bridge}/delivered/${m.id}.json`, JSON.stringify({ id: m.id, sid: '', failed: true, tries: m.tries + 1 }))
@@ -325,6 +376,8 @@ export const register: Register = on => {
     const kept = all.filter((t: any) => !(t.mcp && offTool(t.name, plugins)))
     return kept.length === all.length ? listed : { value: kept }
   })
+
+  on('tool.describe', describeHook)
 
   /** ... and their skills, agents, tool names and server instructions leave the listings the engine injects. */
   on('prompt.attachment', { type: 'skill_listing' }, slimHook)
