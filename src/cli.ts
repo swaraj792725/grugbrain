@@ -293,7 +293,9 @@ async function main() {
           else if (plan.off === 'no tool search') console.log('ℹ️  tool placement: waits for tool search (above); without it a deferred tool could not be loaded');
           else if (!plan.tools.length) console.log('✅ tool placement: no tool worth putting behind tool search');
           else {
-            console.log(`✅ tool placement: ${plan.tools.length} tool(s) go behind tool search, up to ~${k(plan.tokens)} tokens per reply in a chat that carries them all`);
+            console.log(`✅ tool placement: ${plan.tools.length} tool(s) go behind tool search, up to ~${k(plan.liveTokens)} tokens per reply in a chat that carries them all`);
+            if (plan.tokens - plan.liveTokens >= 500)
+              console.log(`   ~${k(plan.tokens - plan.liveTokens)} more only in older chats: tools that no chat has listed in the last day of requests`);
             if (plan.shared.length)
               console.log(`   ${plan.shared.length} of them (~${k(plan.sharedTokens)} tokens) the app also leaves out by itself in some chats: not counted as grug's saving`);
             const e = deferEffect();

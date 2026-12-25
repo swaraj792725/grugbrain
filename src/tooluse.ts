@@ -46,6 +46,8 @@ const HOLD_MS = 3 * DAY;
 const MIXED_MS = 14 * DAY;
 /** A definition counts as sent today when a request carried it within this long of the newest request seen. */
 const RECENT_MS = 7 * DAY;
+/** A planned tool is part of today's figure when some chat listed it within this long of the newest request seen. */
+const LIVE_MS = DAY;
 const SAVED_KEEP_DAYS = 35;
 const MAX_READ = 16 * 1024 * 1024;
 /** One pass reads at most this much (about 1-2 s on a busy laptop); the rest waits for the next pass, newest first. */
@@ -590,6 +592,8 @@ export interface DeferPlan {
   tokens: number;
   /** the share of `tokens` that belongs to `shared` */
   sharedTokens: number;
+  /** the share of `tokens` in tools some chat still listed in the last day of requests: what a chat of today can carry */
+  liveTokens: number;
   /** tokens of all definitions the requests carry inline */
   inlineTokens: number;
   groups: DeferGroup[];
@@ -629,6 +633,7 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
     shared: [],
     tokens: 0,
     sharedTokens: 0,
+    liveTokens: 0,
     inlineTokens: 0,
     groups: [],
     basis: { segs: 0, replies: DEFAULT_REPLIES, ctx: DEFAULT_CTX, model: opts.model || DEFAULT_MODEL },
@@ -723,11 +728,17 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
   groups.sort((a, b) => Number(b.defer) - Number(a.defer) || b.tokens - a.tokens);
   const tools = groups.filter((g) => g.defer).flatMap((g) => g.tools);
   const shared = tools.filter((n) => sharedNow.has(n));
+  // A tool only an old, resumed chat still lists (Artifact: gone from new requests) keeps its place in the plan
+  // for RECENT_MS, so that chat still gets it deferred, but it is no part of what a chat of today carries.
+  let seen = 0;
+  for (const row of Object.values(table)) if (row[2] > seen && row[2] <= now) seen = row[2];
+  const live = tools.filter((n) => table[n][2] > seen - LIVE_MS);
   const plan: DeferPlan = {
     tools,
     shared,
     tokens: groups.filter((g) => g.defer).reduce((n, g) => n + g.tokens, 0),
     sharedTokens: Math.round(sizeOf(table, shared)),
+    liveTokens: Math.round(sizeOf(table, live)),
     inlineTokens,
     groups,
     basis: { segs: segs.length, replies: Math.round(replies), ctx: Math.round(ctx), model }

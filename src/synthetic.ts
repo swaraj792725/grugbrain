@@ -11,6 +11,7 @@ const TAGS = [
   'teammate-message',
   'ci-monitor-event',
   'system-reminder',
+  'side-sessions-event',
   'bash-input',
   'bash-stdout',
   'bash-stderr',
@@ -20,8 +21,18 @@ const TAGS = [
 ].join('|');
 
 const SYNTHETIC = new RegExp(
-  '^\\s*(?:<(?:' + TAGS + ')[\\s>]' +
+  '^\\s*(?:<(?:' + TAGS + ')[\\s/>]' +
     '|\\[SYSTEM NOTIFICATION' +
+    '|\\[Image: (?:source:|original \\d)' +
+    '|\\[Usage limit reached' +
+    '|\\[Earlier usage-limit' +
+    '|\\[Your previous response' +
+    '|\\[Cross-session delivery' +
+    '|Another Claude session sent a message:' +
+    '|Base directory for this skill:' +
+    '|Your response above was cut off' +
+    '|A session-scoped Stop hook is now active' +
+    '|Goal check-in:' +
     '|\\[grugbrain\\b' +
     '|\\[Request interrupted' +
     '|Stop hook feedback:' +
@@ -44,6 +55,8 @@ export function isSynthetic(text: string | null | undefined): boolean {
 /** One leading note; its body never runs past another opening tag that starts a line. */
 const REMINDER = /^\s*<system-reminder>(?:(?!\n<system-reminder>)[\s\S])*?<\/system-reminder>(?:[ \t\r]*(?=\n)\s*|\s*$)/i;
 const REMINDER_CLOSE = '</system-reminder>';
+/** What the person was looking at in an artifact: the app puts it in front of what they typed. */
+const VIEW_CONTEXT = /^\s*<artifact-view-context\b[^>]*>[\s\S]*?<\/artifact-view-context>\s*/i;
 
 /** The text without the note blocks at its end. Plain string steps: a regex anchored at the end backtracks on long blank runs. */
 function withoutTrailingReminders(text: string): string {
@@ -59,7 +72,8 @@ function withoutTrailingReminders(text: string): string {
 
 /**
  * What the person typed, without the notes the app glues on: it puts `<system-reminder>` sections before (and after)
- * a typed message, in the same text or as text blocks of their own. A turn that starts with such a note is therefore
+ * a typed message, in the same text or as text blocks of their own, and an `<artifact-view-context>` block before a
+ * message sent from an artifact. A turn that starts with such a note is therefore
  * not a system turn until the notes are off it. Empty when nothing typed is left.
  *
  * The app puts a line break (or the end of the text) after a leading note and before an appended one, and notes follow
@@ -78,6 +92,12 @@ export function typedText(content: unknown): string {
   }
   if (typeof content !== 'string') return '';
   let s = content;
-  for (let i = 0; i < 20 && REMINDER.test(s); i++) s = s.replace(REMINDER, '');
-  return withoutTrailingReminders(s).trim();
+  for (let i = 0; i < 20; i++) {
+    const next = s.replace(REMINDER, '').replace(VIEW_CONTEXT, '');
+    if (next === s) break;
+    s = next;
+  }
+  const typed = withoutTrailingReminders(s).trim();
+  // an older record cut at its size limit in the middle of the next note's opening tag
+  return typed.length > 1 && '<system-reminder>'.startsWith(typed.toLowerCase()) ? '' : typed;
 }

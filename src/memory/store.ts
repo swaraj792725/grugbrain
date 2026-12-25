@@ -119,16 +119,19 @@ const CAUSE_FORM =
 // An order to look for the cause ("find the root cause first"), or "no root cause".
 const CAUSE_SOUGHT =
   /\bno root cause\b|\b(?:find|finds|finding|look(?:ing)? for|identify|report|ask)(?:\s+(?:out|about|on|the|a|an|its|this|that|actual|real|underlying))*\s+root cause\b/i;
+const CAUSE_SOUGHT_ALL = new RegExp(CAUSE_SOUGHT.source, 'gi');
 // "Root cause: unknown", "the root cause is not known yet": the non-answer has to come straight after the label or the
 // verb that belongs to "root cause" and end the clause, so "Root cause: the config file was not found, so ..." and
 // "was an unknown flag" still state a cause. A sentence that opens with the search and then names the cause
 // ("Finding the root cause took a day: it was a lock") is lost: rare.
 const CAUSE_UNKNOWN =
-  /\broot cause\b(?:\s+(?:here|found|confirmed|identified))?(?:\s+(?:of|in)\b(?:(?!\b(?:is|was|remains)\b)(?:[^.!?:]|\.(?=\w))){0,80}?)?\s*(?::|\b(?:is|was|remains|turned out)\b)[\s*_]*(?:(?:still|currently|so far|as yet)\s+)?(?:unknown|unclear|not (?:yet )?(?:known|found|clear)|still open|open|to be determined|tbd)[*_]*(?=\s*(?:$|[.,;:!?()\u2014\u2013]|-\s|(?:so far|for now|yet|at|and|but|to|in)\b))/i;
+  /\broot cause\b(?:\s+(?:here|found|confirmed|identified))?(?:\s+(?:of|in)\b(?:(?!\b(?:is|was|remains)\b)(?:[^.!?:]|\.(?=\w))){0,80}?)?\s*(?::|\b(?:is|was|remains|turned out|has|had)\b)[\s*_]*(?:(?:still|currently|so far|as yet)\s+)?(?:unknown|unclear|not (?:yet )?(?:been )?(?:known|found|clear|identified|determined|established|confirmed)|still open|open|to be determined|tbd)[*_]*(?=\s*(?:$|[.,;:!?()\u2014\u2013]|-\s|(?:so far|for now|yet|at|and|but|to|in)\b))/i;
 
 /** "The root cause is a stale lock" states a cause; "find the root cause first" or "root cause: unknown" does not. */
-export function statesCause(s: string): boolean {
-  if (CAUSE_SOUGHT.test(s) || CAUSE_UNKNOWN.test(s)) return false;
+export function statesCause(text: string): boolean {
+  // an order to look for the cause says nothing itself; a later clause of the same sentence still can
+  const s = text.replace(CAUSE_SOUGHT_ALL, ' ');
+  if (!/\broot cause\b/i.test(s) || CAUSE_UNKNOWN.test(s)) return false;
   const labelled = /^root cause:\s*\S/i.test(s);
   const rest = s.replace(/^root cause:\s*/i, '');
   if (labelled && !/\broot cause\b/i.test(rest)) return true; // "Root cause: <what it was>"

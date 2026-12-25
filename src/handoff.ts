@@ -534,10 +534,20 @@ interface Block {
 
 const normalised = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
 
-/** Equal, or one is a cut copy of the other. A short opening ("yes", "merge it") is not a cut copy. */
+/**
+ * Equal, or one is a cut copy of the other, or a long message sent again with only its ending changed (an edit whose
+ * first wording lies too far back in the transcript to show its parent). A short opening ("yes", "merge it") is not a
+ * cut copy, and short requests that differ in a word stay two requests.
+ */
 function sameOrCut(a: string, b: string): boolean {
   const [short, long] = [normalised(a), normalised(b)].sort((x, y) => x.length - y.length);
-  return short === long || (short.length >= 60 && long.startsWith(short));
+  if (short === long) return true;
+  if (short.length < 60) return false;
+  if (long.startsWith(short)) return true;
+  if (short.length < 120) return false;
+  let same = 0;
+  while (same < short.length && short[same] === long[same]) same++;
+  return same >= short.length * 0.9;
 }
 
 /**

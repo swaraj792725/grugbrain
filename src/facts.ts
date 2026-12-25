@@ -6,7 +6,7 @@
  */
 
 import { isJunkNote, similarity, statesCause, statesDecision } from './memory/store.js';
-import { isSynthetic } from './synthetic.js';
+import { isSynthetic, typedText } from './synthetic.js';
 import { quotedOnly, transcriptEntriesFrom } from './handoff.js';
 
 export type FactKind = 'decision' | 'cause' | 'preference' | 'command';
@@ -109,8 +109,8 @@ export function scanFacts(transcriptPath: string | undefined, offset = 0, failed
           }
         }
       }
-      // Block by block: the app can put its own notes beside what the user typed.
-      const t = textOf(Array.isArray(c) ? c.filter((b: any) => !isSynthetic(b?.text)) : c);
+      // Only what was typed: the app puts its own notes beside it, as blocks or in the same text.
+      const t = typedText(c);
       if (!t || isSystemEntry(e, t) || NOISE.test(t) || /^\s*(?:grug\s+)?remember\b/i.test(t)) return;
       for (const line of t.split(/\n+/)) {
         const s = line.trim();

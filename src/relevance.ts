@@ -112,10 +112,11 @@ const RESUME =
 
 /** What may stand before the resume phrase in its sentence: filler and the punctuation left around a removed statement. */
 const RESUME_LEAD = /^(?:[\s,;:.\-\u2013\u2014]|(?:please|ok|okay|now|so|hey|hi|can you|could you|just|and|but|then|anyway|alright|well|plus)\b)*$/i;
-const RESUME_FILLER = new Set(['please', 'thanks', 'thank', 'again', 'now', 'off', 'okay', 'hey', 'just', 'then', 'anyway', 'alright', 'well', 'plus']);
+// a resume verb said twice ("continue ... so continue from where we left off") asks for nothing more
+const RESUME_FILLER = new Set(['please', 'thanks', 'thank', 'again', 'now', 'off', 'okay', 'hey', 'just', 'then', 'anyway', 'alright', 'well', 'plus', 'continue', 'resume']);
 
 /** Who a "the work stopped" statement can be about. */
-const WHO = "(?:(?:i|we|you|it)(?:['\u2019](?:ve|s|m))?|(?:the|my|our|this|your)\\s+(?:app|session|chat|connection|computer|laptop|machine|internet|network|power))";
+const WHO = "(?:(?:i|we|you|it)(?:['\u2019](?:ve|s|m))?|(?:the|my|our|this|your)\\s+(?:app|session|chat|connection|computer|laptop|machine|internet|network|power)|claude(?:\\s+code)?)";
 const LIMIT = '(?:(?:the|my|our|your)\\s+)?(?:(?:usage|rate|session|weekly|5-hour)\\s+)?(?:limit|quota)';
 const AUX = '(?:has|have|had|was|were|is|got)(?:\\s+(?:been|now|just))?';
 /** Statements that only say the work stopped. Each has to open its clause, so "handle a quota reset" stays a request. */

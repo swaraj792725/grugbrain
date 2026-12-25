@@ -12,7 +12,7 @@ import { ensureDir, paths, readJson, writeJsonAtomic } from './config.js';
 import { transcriptEntriesFrom } from './handoff.js';
 import { projectTranscriptDir } from './history.js';
 import { isSystemEntry } from './facts.js';
-import { isSynthetic } from './synthetic.js';
+import { typedText } from './synthetic.js';
 
 const MAX_TEXT = 3000;
 const NOISE = /^\s*(\[grugbrain |<system-reminder>|<command-(name|message|args)>|<local-command-stdout>|Caveat: The messages below)/;
@@ -39,8 +39,8 @@ export function archiveSession(cwd: string, sessionId: string, transcript: strin
   for (const e of part.entries) {
     if (!e || e.isSidechain || e.isMeta || (e.type !== 'user' && e.type !== 'assistant')) continue;
     const c = e.message?.content;
-    // Block by block: the app can put its own notes beside what the user typed.
-    const text = textOf(e.type === 'user' && Array.isArray(c) ? c.filter((b: any) => !isSynthetic(b?.text)) : c).trim();
+    // Only what was typed: the app puts its own notes beside it, as blocks or in the same text.
+    const text = (e.type === 'user' ? typedText(c) : textOf(c)).trim();
     if (text.length < 12 || NOISE.test(text) || (e.type === 'user' && isSystemEntry(e, text))) continue;
     lines.push(JSON.stringify({ type: e.type, timestamp: e.timestamp, message: { role: e.type, content: [{ type: 'text', text: text.slice(0, MAX_TEXT) }] } }));
   }

@@ -415,6 +415,22 @@ describe('tooluse', () => {
       expect(deferPlan({ force: true, now: NOW + 20 * DAY }).shared).toEqual(['mcp__big__a']);
     });
 
+    it("keeps a tool only an older chat still lists out of today's figure", () => {
+      project();
+      // three days back a resumed chat still carried `Old`; the chats of the last day carry everything but that one
+      append('s2', [origin(), shape(NOW - 3 * DAY, [def('Read'), def('Bash'), def('Old', 80000), def('mcp__big__a'), def('mcp__big__b'), def('mcp__used__go')])]);
+      append('s3', [origin(), shape(NOW - 3600000, [def('Read'), def('Bash'), def('mcp__big__a'), def('mcp__big__b'), def('mcp__used__go')])]);
+      updateToolUse();
+      const plan = deferPlan({ force: true, now: NOW + 6 * DAY });
+      // still planned, so the old chat gets it deferred when it is opened again
+      expect(plan.tools).toContain('Old');
+      expect(plan.tools).toContain('mcp__big__a');
+      // but what a chat of today can carry leaves it out
+      expect(plan.tokens - plan.liveTokens).toBeGreaterThan(19000);
+      expect(plan.tokens - plan.liveTokens).toBeLessThan(21000);
+      expect(plan.liveTokens).toBeGreaterThan(19000);
+    });
+
     it('does not count a tool the app no longer sends', () => {
       project();
       append('s1', [shape(NOW - 10 * DAY, [def('Gone', 80000)])]);
