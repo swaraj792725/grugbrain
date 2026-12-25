@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ensureDir, loadConfig, paths } from '../config.js';
 import { recordActivity } from '../stats.js';
+import { pruneAll } from '../prune.js';
 import { writeGraphHtml } from './graphhtml.js';
 import { consolidate, ingestPending, loadMemory, MemoryDB, saveMemory } from './store.js';
 import { exportVault } from './vault.js';
@@ -23,6 +24,23 @@ const lastFile = () => path.join(paths.home(), 'maintain-last');
 const fullFile = () => path.join(paths.home(), 'maintain-full');
 /** With nothing new to read, the consolidate + vault + graph pass (seconds on a big memory) runs at most this often. */
 const FULL_EVERY_MS = 6 * 60 * 60 * 1000;
+const pruneFile = () => path.join(paths.home(), 'prune-last');
+const PRUNE_EVERY_MS = 60 * 60 * 1000;
+
+/** Disk housekeeping (prune.ts) at most hourly; `force` runs it now. */
+function prune(force?: boolean): void {
+  try {
+    if (!force && Date.now() - fs.statSync(pruneFile()).mtimeMs < PRUNE_EVERY_MS) return;
+  } catch {
+    /* never ran */
+  }
+  try {
+    fs.writeFileSync(pruneFile(), String(Date.now()));
+    pruneAll();
+  } catch {
+    /* best-effort */
+  }
+}
 
 function alive(pid: number): boolean {
   if (!pid || pid === process.pid) return pid === process.pid;
@@ -126,6 +144,7 @@ export function maintain(opts: { quietMs?: number; force?: boolean } = {}): Main
     } catch {
       /* never */
     }
+    prune(opts.force);
     // Nothing new: decay-driven pruning and the vault can wait (the daemon asks every 20 min, hooks after every session).
     if (!ingested && !opts.force && Date.now() - lastFull < FULL_EVERY_MS) {
       if (sig() !== ledgerBefore) saveMemory(db);

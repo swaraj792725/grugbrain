@@ -15,13 +15,28 @@ import { recordActivity } from '../stats.js';
 const WRAPPED = / exec (?:--app [a-z]+ )?-- '/;
 // Runs that never end or need a terminal: never wrapped (the wrapper prints only at the end).
 const NO_WRAP = /(^|[\s;&|(])(?:vim?|nano|less|more|top|htop|ssh|tail\s+-f|watch|docker\s+(?:compose\s+)?(?:up|logs\s+-f|attach|exec\s+-it)|npm\s+(?:run\s+)?(?:dev|start|serve)|pnpm\s+(?:run\s+)?(?:dev|start|serve)|yarn\s+(?:dev|start|serve)|next\s+dev|vite(?:\s+dev)?\s*$|python3?\s+-m\s+http\.server)\b|--watch\b|\s-w(?:\s|$)|&\s*$/;
-const NOISY = /(^|[\s;&|(])(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i|add|update|test|run\s+(?:test|build|lint|check|typecheck))\b|(?:pip3?|uv\s+pip|poetry)\s+install\b|cargo\s+(?:build|test|check|clippy)\b|go\s+(?:build|test|vet)\b|(?:pytest|vitest|jest|tsc|mvn|gradle|\.\/gradlew)\b|make\b/;
+// Tools that count only as the command being run, never as a word in its arguments.
+const NOISY = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i|add|update|test|run\s+(?:test|build|lint|check|typecheck))\b|(?:pip3?|uv\s+pip|poetry)\s+install\b|cargo\s+(?:build|test|check|clippy)\b|go\s+(?:build|test|vet)\b|(?:pytest|vitest|jest|tsc|eslint|mvnw?|gradlew?|make)(?=$|[\s)<>]))/;
+// Commands an output rule may apply to (ruleFor alone also matches `ls cmake`).
+const RULE_HEAD = /^(?:npm|pnpm|yarn|bun|pipx?|pip3|uv|poetry|conda|cargo|go|apt|apt-get|dpkg|aptitude|brew|docker|docker-compose|git|cmake|ninja)(?=$|\s)/;
+// What may stand in front of the command: env assignments, shell words, runners.
+const LEAD = /^(?:[({!]\s*|[A-Za-z_]\w*=\S*\s+|(?:do|then|else|time|sudo|env|npx|bunx)\s+(?:-\S+\s+)*|nice\s+(?:-n\s*\d+\s+)?|timeout\s+(?:-\S+\s+)*\d+[smh]?\s+|(?:uv|poetry|pipenv)\s+run\s+|(?:pnpm|yarn)\s+(?:exec\s+|dlx\s+)?(?=(?:vitest|jest|tsc|eslint)\b)|python3?\s+-m\s+)/;
+
+/** The commands of a line, each starting at its program name (quoted text and paths dropped). */
+function commandHeads(cmd: string): string[] {
+  const bare = cmd.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '_');
+  return bare.split(/&&|\|\||[;|\n]|(?<![<>])&(?!>)|\$\(/).map((part) => {
+    let s = part.trim();
+    for (let m = LEAD.exec(s); m; m = LEAD.exec(s)) s = s.slice(m[0].length);
+    return s.replace(/^[^\s=]*\//, '');
+  });
+}
 
 /** Is this a finite, noisy command worth shortening (tests, builds, installs)? */
 export function shouldWrap(cmd: string): boolean {
   const c = cmd.trim();
   if (!c || c.length > 2000 || WRAPPED.test(c) || NO_WRAP.test(c)) return false;
-  return Boolean(ruleFor(c) || checkSegment(c) || NOISY.test(c));
+  return commandHeads(c).some((s) => NOISY.test(s) || Boolean(checkSegment(s) || (RULE_HEAD.test(s) && ruleFor(s))));
 }
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -80,6 +95,7 @@ export async function runExec(cmd: string, app = 'another app'): Promise<number>
   } catch {
     text = raw; // never lose the output
   }
-  process.stdout.write(text.endsWith('\n') || !text ? text : text + '\n');
+  // The caller exits right away: a piped stdout must have taken it all first.
+  await new Promise<void>((resolve) => process.stdout.write(text.endsWith('\n') || !text ? text : text + '\n', () => resolve()));
   return code;
 }

@@ -23,6 +23,8 @@ interface ShadowState {
   lastTotal?: number;
   lastPrompt?: string;
   lastReply?: string;
+  /** Inside a line longer than one chunk: drop input up to its newline. */
+  skipping?: boolean;
 }
 
 const MAX_CHUNK = 8 * 1024 * 1024;
@@ -234,19 +236,31 @@ export function syncShadow(client: Client, sid: string, source: string | undefin
       // The app rewrote its log: start the shadow over.
       st.offset = 0;
       st.pending = [];
+      st.skipping = false;
       fs.rmSync(out, { force: true });
     }
-    if (size > st.offset) {
+    // Normally one chunk a call; go on only while getting past a line too long for a chunk.
+    while (size > st.offset) {
       const len = Math.min(size - st.offset, MAX_CHUNK);
       const buf = Buffer.alloc(len);
-      const fd = fs.openSync(source, 'r');
-      fs.readSync(fd, buf, 0, len, st.offset);
-      fs.closeSync(fd);
-      const text = buf.toString('utf8');
-      const end = text.lastIndexOf('\n');
-      if (end >= 0) {
+      const src = fs.openSync(source, 'r');
+      fs.readSync(src, buf, 0, len, st.offset);
+      fs.closeSync(src);
+      // Cut on bytes, so offsets stay exact when a chunk edge splits a character.
+      let from = 0;
+      if (st.skipping) {
+        const nl = buf.indexOf(10);
+        if (nl < 0) {
+          st.offset += len;
+          continue;
+        }
+        from = nl + 1;
+        st.skipping = false;
+      }
+      const end = buf.lastIndexOf(10);
+      if (end >= from) {
         const lines: string[] = [];
-        for (const line of text.slice(0, end).split('\n')) {
+        for (const line of buf.toString('utf8', from, end).split('\n')) {
           if (!line.trim()) continue;
           let e: any;
           try {
@@ -258,8 +272,15 @@ export function syncShadow(client: Client, sid: string, source: string | undefin
           for (const c of conv) lines.push(JSON.stringify(c));
         }
         if (lines.length) fs.appendFileSync(out, lines.join('\n') + '\n');
-        st.offset += Buffer.byteLength(text.slice(0, end + 1), 'utf8');
+        st.offset += end + 1;
+        break;
       }
+      if (from) st.offset += from;
+      else if (len === MAX_CHUNK) {
+        st.offset += len;
+        st.skipping = true;
+        st.pending = []; // the dropped line may have been a call or its result
+      } else break; // a half-written last line waits
     }
     fs.writeFileSync(statePath(client, sid), JSON.stringify(st));
   } catch {

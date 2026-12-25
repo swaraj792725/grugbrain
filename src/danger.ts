@@ -74,12 +74,44 @@ function gitRisk(words: string[]): string | null {
 const SQL_CLIENT = /\b(psql|mysql|mariadb|sqlite3|sqlcmd|mongosh?|clickhouse(?:-client)?|cockroach|duckdb)\b/;
 const SQL_DROP = /\b(drop\s+(table|database|schema)|truncate\s+(table\s+)?\w)|\bdelete\s+from\s+\w+\s*(;|$|["'])|dropDatabase\(\)/i;
 
+const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g;
+/** Programs that run a client named later on their line (a container, another host, another shell). */
+const SQL_WRAPPER = /^(docker|docker-compose|podman|kubectl|ssh|bash|sh|zsh|eval|su|heroku|fly|flyctl)$/;
+const SQL_CLIENT_BIN = new RegExp(`^${SQL_CLIENT.source.replace(/\\b/g, '')}$`);
+/** Words before the program that runs: assignments, sudo and friends (with their option values), shell keywords. */
+const PREFIX = /^(\w+=.*|sudo|command|exec|nohup|time|timeout|nice|xargs|env|if|then|else|elif|while|until|do|!|\{|\d+[smhd]?|-.*)$/;
+
+/** Is a database client actually run (not just mentioned in a message, a pattern or a path)? */
+function runsSqlClient(raw: string): boolean {
+  const text = raw.replace(/\\\n/g, ' ').replace(HEREDOC, (m) => m.slice(0, m.indexOf('\n'))); // keeps `<<EOF | psql`
+  // Same length as `text`, with quoted text and comments filled in, so separators inside them do not split.
+  const mask = text.replace(/\\.|'[^']*'|"(?:[^"\\]|\\.)*"|(?<![^\s;&|(])#[^\n]*/g, (m) => '_'.repeat(m.length));
+  // $(...) and backticks run even inside double quotes (not inside single ones).
+  const live = text.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (m) => (m[0] === "'" ? "''" : m));
+  if (new RegExp('(\\$\\(|`)\\s*' + SQL_CLIENT.source).test(live)) return true;
+  const cuts = [...mask.matchAll(/\n|;|&&|\|\|?|\$\(/g)];
+  let from = 0;
+  for (const cut of [...cuts, null]) {
+    const seg = text.slice(from, cut ? cut.index : text.length);
+    const masked = mask.slice(from, cut ? cut.index : text.length);
+    if (cut) from = cut.index! + cut[0].length;
+    const words = [...masked.matchAll(/[^\s()]+/g)].map((w) => unquote(seg.slice(w.index, w.index! + w[0].length)));
+    let i = 0;
+    // The word after -u/-g/-n is that option's value, unless it is the client itself (sudo -n psql).
+    const isClient = (w: string) => SQL_CLIENT_BIN.test(w.replace(/^.*\//, ''));
+    while (i < words.length && !isClient(words[i]) && (PREFIX.test(words[i]) || /^-[ugn]$/.test(words[i - 1] || ''))) i++;
+    const bin = (words[i] || '').replace(/^.*\//, '');
+    if (SQL_CLIENT_BIN.test(bin) || (SQL_WRAPPER.test(bin) && SQL_CLIENT.test(seg))) return true;
+  }
+  return false;
+}
+
 /** Why this command needs the user's yes, or null when it does not. */
 export function dangerReason(command: string): string | null {
   const raw = String(command || '');
   if (!raw.trim() || raw.length > 20_000) return null;
-  // SQL lives inside quotes (psql -c "DROP TABLE x"), so it is checked on the raw text, client named.
-  if (SQL_CLIENT.test(raw) && SQL_DROP.test(raw.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g, ''))) return 'this drops or wipes database data';
+  // SQL lives inside quotes (psql -c "DROP TABLE x"), so it is checked on the raw text, when a client is really run.
+  if (SQL_DROP.test(raw.replace(HEREDOC, '')) && runsSqlClient(raw)) return 'this drops or wipes database data';
   if (/\b(prisma\s+migrate\s+reset|rails\s+db:(drop|reset)|rake\s+db:(drop|reset)|dropdb)\b/.test(raw)) return 'this drops and recreates the database';
   const cmd = commandPart(raw);
   if (/\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(cmd)) return 'this runs a script straight from the internet';

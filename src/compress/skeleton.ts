@@ -173,6 +173,35 @@ function indentOf(line: string): number {
   return m ? m[0].replace(/\t/g, '    ').length : 0;
 }
 
+/**
+ * A Python line without its comment and string contents (quotes stay), so brackets and ':' can be
+ * counted. `open.q` carries a string that runs on to the next line.
+ */
+function pythonCode(line: string, open: { q: string }): string {
+  let code = '';
+  for (let i = 0; i < line.length; i++) {
+    if (open.q) {
+      if (line[i] === '\\') i++;
+      else if (line.startsWith(open.q, i)) {
+        code += open.q;
+        i += open.q.length - 1;
+        open.q = '';
+      }
+      continue;
+    }
+    const c = line[i];
+    if (c === '#') break;
+    if (c === '"' || c === "'") {
+      open.q = line.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      code += open.q;
+      i += open.q.length - 1;
+    } else code += c;
+  }
+  // A one-quote string cannot run on without a backslash.
+  if (open.q.length === 1 && !line.endsWith('\\')) open.q = '';
+  return code;
+}
+
 function skeletonizePython(code: string): string {
   const lines = code.split('\n');
   const out: string[] = [];
@@ -186,19 +215,31 @@ function skeletonizePython(code: string): string {
       continue;
     }
     const base = indentOf(line);
-    // Signature may span lines until a line ends with ':' at paren depth 0.
+    // Signature may span lines until the header ':' at paren depth 0.
     let depth = 0;
+    let colon = false;
+    let oneLine = false;
+    const open = { q: '' };
     let j = i;
     for (; j < lines.length; j++) {
-      const l = lines[j].replace(/#.*$/, '');
-      for (const ch of l) {
-        if ('([{'.includes(ch)) depth++;
-        else if (')]}'.includes(ch)) depth--;
+      const l = pythonCode(lines[j], open);
+      for (let c = 0; c < l.length; c++) {
+        if ('([{'.includes(l[c])) depth++;
+        else if (')]}'.includes(l[c])) depth--;
+        else if (l[c] === ':' && depth === 0 && !colon) {
+          colon = true;
+          // Code after the header colon: the body is on this line, there is nothing to stub.
+          oneLine = l.slice(c + 1).trim() !== '';
+        }
       }
       out.push(lines[j]);
-      if (depth <= 0 && /:\s*$/.test(l)) break;
+      if (depth <= 0 && colon && !open.q && !l.endsWith('\\')) break;
     }
     j++;
+    if (oneLine) {
+      i = j;
+      continue;
+    }
     // Body = following lines indented deeper than the def (blank lines included).
     let k = j;
     while (k < lines.length && (lines[k].trim() === '' || indentOf(lines[k]) > base)) k++;
@@ -211,8 +252,8 @@ function skeletonizePython(code: string): string {
     if (first && /^\s*[rbuf]*("""|''')/.test(first)) {
       const q = first.includes('"""') ? '"""' : "'''";
       const t = first.trim();
-      const oneLine = t.length > 6 && t.endsWith(q) && t.indexOf(q) !== t.lastIndexOf(q);
-      out.push(oneLine ? `${pad}${t}` : `${pad}${t.replace(/\s*$/, '')} …${q}`);
+      const closed = t.length > 6 && t.endsWith(q) && t.indexOf(q) !== t.lastIndexOf(q);
+      out.push(closed ? `${pad}${t}` : `${pad}${t.replace(/\s*$/, '')} …${q}`);
     }
     out.push(`${pad}...  # ${body.length} lines`);
     for (let b = bodyEnd; b < k; b++) out.push(lines[b]);

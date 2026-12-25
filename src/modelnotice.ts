@@ -62,7 +62,8 @@ export function compactNotice(cfg: GrugConfig, sid: string, model: string, now: 
   const after = Math.max(1, cfg.compactAlert?.after || 4);
   if (!cfg.compactAlert?.enabled || !sid || !figures || !figures.fresh || figures.base - figures.fresh < 20000) return undefined;
   const events = readBuffer(sid);
-  const compactions = events.filter((e) => e.t === 'compact').length;
+  // PreCompact and SessionStart both log 'compact' (context reset markers, /clear too); the start after it happens once per compaction.
+  const compactions = events.filter((e) => e.t === 'start' && e.source === 'compact').length;
   const shown = events.filter((e) => e.t === 'nudge' && e.k === 'compact').length;
   if (compactions < after * 3 ** shown) return undefined;
   appendBuffer(sid, { t: 'nudge', ts: now, k: 'compact' });

@@ -2,8 +2,8 @@
  * Graph-first hints at the moment Claude is about to search or read:
  *  - Grep for a symbol the code graph knows -> tell it where the symbol lives (path + line range).
  *    Never blocks: the hint rides along with the search, so the next step is a ranged read.
- *  - Read of a mid-size code file in full -> once, point at the outline (a fraction of the tokens),
- *    then a ranged Read (which is also what Edit needs). Repeating the same Read goes through.
+ *  - Read of a mid-size code file in full -> once, ask for Grep then a ranged Read (a fraction of the
+ *    tokens, and what Edit needs). Repeating the same Read goes through.
  */
 
 import * as fs from 'node:fs';
@@ -106,14 +106,14 @@ export function navPreTool(cfg: GrugConfig, input: NavInput, sid: string, cwd: s
     const sk = skeletonize(code, file);
     if (sk.language === 'unknown' || sk.originalTokens < 2500 || sk.skeletonTokens > sk.originalTokens * 0.45) return null;
     appendBuffer(sid, { t: 'nav', ts: now, key, files: [path.relative(path.resolve(cwd), abs)] });
-    recordActivity({ kind: 'nav', msg: `Suggested outline before a full read of ${path.basename(file)} (~${sk.originalTokens} tok, outline ~${sk.skeletonTokens})`, project: proj });
+    recordActivity({ kind: 'nav', msg: `Asked for a ranged read before a full read of ${path.basename(file)} (~${sk.originalTokens} tok)`, project: proj });
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason:
-          `grugbrain: ${path.basename(file)} is ~${sk.originalTokens} tokens; its outline is only ~${sk.skeletonTokens} (grugbrain outline tool, if you need the overview). ` +
-          `Otherwise Grep for the symbol you need (or use the line ranges already in your context), then Read with offset/limit for just that part (that also satisfies Edit). ` +
+          `grugbrain: ${path.basename(file)} is ~${sk.originalTokens} tokens. ` +
+          `Grep for the symbol you need (or use the line ranges already in your context), then Read with offset/limit for just that part (that also satisfies Edit). ` +
           `To read the whole file anyway, repeat the same Read and it will be allowed.`
       }
     };

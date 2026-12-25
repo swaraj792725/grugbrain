@@ -3,7 +3,8 @@
  * the errors already present in that file and the files that import it are noted; after the edit only NEW errors are
  * reported, so pre-existing breakage never sends Claude off course. Uses the project's own TypeScript and tsconfig,
  * checks just the edited file plus its in-project importers (a signature change shows up at the callers), and stays
- * silent when nothing new broke. A project where one check takes too long is skipped for the rest of the session.
+ * silent when nothing new broke. A project where one check takes too long, or gets killed by the hook timeout, is
+ * skipped for a week, in every session.
  */
 
 import * as fs from 'node:fs';
@@ -14,10 +15,11 @@ import { graphIndexFor, projectImports } from './graph.js';
 
 const TS_RE = /\.(ts|tsx|mts|cts)$/i;
 const SLOW_MS = 2500;
+const SLOW_FOR_MS = 7 * 86400000;
+const STALE_RUN_MS = 60000; // no hook lives this long: an older marker is a killed run, whatever owns its pid now
 const MAX_IMPORTERS = 6;
 
 interface State {
-  slow?: string[];
   base?: Record<string, string[]>;
 }
 
@@ -47,6 +49,82 @@ function saveState(sid: string, s: State): void {
   writeJsonAtomic(file, s);
 }
 
+/** Read once per call so a loaded machine (or a test) can raise the budget. */
+const budget = (): number => Number(process.env.GRUG_TYPECHECK_BUDGET_MS) || SLOW_MS;
+
+interface Slow {
+  running?: { pid: number; ts: number };
+  slowAt?: number;
+}
+
+const slowFile = (): string => path.join(paths.home(), 'typecheck-slow.json');
+
+function loadSlow(): Record<string, Slow> {
+  const r = readJson(slowFile());
+  return r.ok && r.value && typeof r.value === 'object' ? (r.value as Record<string, Slow>) : {};
+}
+
+function updateSlow(project: string, change: (e: Slow) => void): void {
+  const all = loadSlow();
+  const e = all[project] || {};
+  change(e);
+  if (e.running || e.slowAt) all[project] = e;
+  else delete all[project];
+  writeJsonAtomic(slowFile(), all);
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === 'EPERM';
+  }
+}
+
+/** A marker whose process is gone means the check was killed before it could say it was slow. */
+function isSlow(project: string): boolean {
+  const e = loadSlow()[project];
+  if (!e) return false;
+  if (e.slowAt && Date.now() - e.slowAt < SLOW_FOR_MS) return true;
+  const run = e.running;
+  if (!run || (alive(run.pid) && Date.now() - run.ts < STALE_RUN_MS)) return false;
+  updateSlow(project, (x) => {
+    delete x.running;
+    x.slowAt = Date.now();
+  });
+  return true;
+}
+
+/** typeErrors with the project marked as being checked, so a kill by the hook timeout still leaves a trace. */
+function timedErrors(cwd: string, abs: string, budgetMs: number): ReturnType<typeof typeErrors> {
+  const project = path.resolve(cwd);
+  const owner = !loadSlow()[project]?.running; // another session is checking: leave its marker alone
+  if (owner) updateSlow(project, (e) => (e.running = { pid: process.pid, ts: Date.now() }));
+  const r = typeErrors(cwd, abs);
+  const slow = !!r && r.ms > budgetMs;
+  if (owner || slow) {
+    updateSlow(project, (e) => {
+      if (owner) delete e.running;
+      if (slow) e.slowAt = Date.now();
+    });
+  }
+  return r;
+}
+
+/** The tsconfig that compiles this file: the found one, or in a solution-style root (Vite) one it references. */
+function configFor(ts: any, cfgPath: string, abs: string): any {
+  const parse = (p: string) => ts.getParsedCommandLineOfConfigFile(p, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} });
+  const has = (c: any) => !!c && c.fileNames.some((f: string) => path.resolve(f) === abs);
+  const root = parse(cfgPath);
+  if (has(root)) return root;
+  for (const ref of root?.projectReferences || []) {
+    const c = parse(ts.resolveProjectReferencePath(ref));
+    if (has(c)) return c;
+  }
+  return null; // no config includes it: default options would only invent errors
+}
+
 /** In-project files that import this file (code graph cache, or a quick build for a small repo). */
 export function importersOf(cwd: string, abs: string): string[] {
   const { index } = graphIndexFor(cwd, 120);
@@ -70,10 +148,12 @@ export function typeErrors(cwd: string, abs: string): { errors: { file: string; 
   try {
     const cfgPath = ts.findConfigFile(path.dirname(abs), ts.sys.fileExists);
     if (!cfgPath || !path.resolve(cfgPath).startsWith(path.resolve(cwd) + path.sep)) return null; // no tsconfig of this project
-    const parsed = ts.getParsedCommandLineOfConfigFile(cfgPath, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic() {} });
+    const parsed = configFor(ts, cfgPath, abs);
     if (!parsed) return null;
     const files = [abs, ...importersOf(cwd, abs)].filter((f) => fs.existsSync(f));
-    const program = ts.createProgram(files, { ...parsed.options, noEmit: true, skipLibCheck: true, incremental: false, composite: false });
+    // The project's ambient declarations are roots too (errors are still collected only for `files`).
+    const ambient = parsed.fileNames.filter((f: string) => /\.d\.[mc]?ts$/i.test(f));
+    const program = ts.createProgram([...files, ...ambient], { ...parsed.options, noEmit: true, skipLibCheck: true, incremental: false, composite: false });
     const errors: { file: string; line: number; text: string; fp: string }[] = [];
     for (const f of files) {
       const sf = program.getSourceFile(f);
@@ -99,33 +179,30 @@ function eligible(cwd: string, file: string): string | null {
 }
 
 /** PreToolUse: remember the errors that exist before this edit. */
-export function typeBaseline(sid: string, cwd: string, file: string): void {
+export function typeBaseline(sid: string, cwd: string, file: string, budgetMs = budget()): void {
   const abs = eligible(cwd, file);
-  if (!abs) return;
+  if (!abs || isSlow(path.resolve(cwd))) return;
   const s = loadState(sid);
-  if (s.slow?.includes(path.resolve(cwd))) return;
-  const r = fs.existsSync(abs) ? typeErrors(cwd, abs) : { errors: [], ms: 0 };
+  const r = fs.existsSync(abs) ? timedErrors(cwd, abs, budgetMs) : { errors: [], ms: 0 };
   if (!r) return;
   s.base = s.base || {};
   s.base[abs] = r.errors.map((e) => e.fp);
-  if (r.ms > SLOW_MS) s.slow = [...(s.slow || []), path.resolve(cwd)];
   saveState(sid, s);
 }
 
 /** PostToolUse: text for Claude about errors this edit introduced, or null. */
-export function typeCheckMessage(sid: string, cwd: string, file: string): string | null {
+export function typeCheckMessage(sid: string, cwd: string, file: string, budgetMs = budget()): string | null {
   const abs = eligible(cwd, file);
   if (!abs) return null;
   const s = loadState(sid);
   const before = s.base?.[abs];
-  if (!before || s.slow?.includes(path.resolve(cwd))) return null; // no baseline: cannot tell new from old
-  const r = typeErrors(cwd, abs);
+  if (!before || isSlow(path.resolve(cwd))) return null; // no baseline: cannot tell new from old
+  const r = timedErrors(cwd, abs, budgetMs);
   if (!r) return null;
   const seen = new Set(before);
   const fresh = r.errors.filter((e) => !seen.has(e.fp));
   // The new state is the baseline for the next edit of this file, so an error is reported once.
   s.base![abs] = r.errors.map((e) => e.fp);
-  if (r.ms > SLOW_MS) s.slow = [...(s.slow || []), path.resolve(cwd)];
   saveState(sid, s);
   if (!fresh.length) return null;
   const lines = fresh.slice(0, 6).map((e) => `${e.file}:${e.line} ${e.text.length > 220 ? e.text.slice(0, 220) + '…' : e.text}`);

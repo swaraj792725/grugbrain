@@ -8,10 +8,11 @@
 import { transcriptEntries } from './handoff.js';
 import type { GrugConfig } from './config.js';
 
-const RANK: Record<string, number> = { haiku: 1, sonnet: 2, opus: 3 };
+const RANK: Record<string, number> = { haiku: 1, sonnet: 2, opus: 3, fable: 4 };
 
 function tier(model: string): string {
   const m = model.toLowerCase();
+  if (m.includes('fable') || m.includes('mythos')) return 'fable'; // one price tier, above Opus
   return m.includes('opus') ? 'opus' : m.includes('sonnet') ? 'sonnet' : m.includes('haiku') ? 'haiku' : '';
 }
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -2046,7 +2046,7 @@ describe('graph-first hints', () => {
     const { cwd, big, tiny } = bigCodeProject('nav2');
     const d = await pre('n3', cwd, 'Read', { file_path: big });
     expect(d.hookSpecificOutput.permissionDecision).toBe('deny');
-    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/orders\.ts is ~\d+ tokens; its outline is only ~\d+.*offset\/limit.*(satisfies Edit).*repeat the same Read/);
+    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/orders\.ts is ~\d+ tokens\..*offset\/limit.*(satisfies Edit).*repeat the same Read/);
     expect(await pre('n3', cwd, 'Read', { file_path: big })).toBeNull(); // repeat allowed
     expect(await pre('n4', cwd, 'Read', { file_path: big, offset: 10, limit: 40 })).toBeNull(); // ranged
     expect(await pre('n4', cwd, 'Read', { file_path: tiny })).toBeNull(); // small
@@ -3217,6 +3217,7 @@ describe('quality gates (v2.23)', () => {
     const { buildGraphIndex } = await import('../src/graph.js');
     buildGraphIndex(cwd);
     const a = path.join(cwd, 'src/a.ts');
+    vi.stubEnv('GRUG_TYPECHECK_BUDGET_MS', '1000000000'); // a loaded machine must not count as a slow project
     const ev = { session_id: 't1', cwd, tool_name: 'Edit', tool_input: { file_path: a }, tool_response: { filePath: a } };
     await runHook('pre-tool', ev);
     fs.writeFileSync(a, 'export function price(x: string): number {\n  return x.length;\n}\n');
@@ -3231,7 +3232,8 @@ describe('quality gates (v2.23)', () => {
     fs.writeFileSync(a, 'export function price(x: string): number {\n  return x.length + 1;\n}\n');
     expect(await runHook('post-tool', ev)).toBeNull();
     expect(await runHook('post-tool', { ...ev, session_id: 't2' })).toBeNull();
-  }, 20000);
+    vi.unstubAllEnvs();
+  }, 120000);
 
   it('conventions: notes naming the file surface once before an edit, nothing for unrelated files', async () => {
     const cwd = proj({ 'src/billing/invoice.ts': 'x', 'src/other.ts': 'y' });
@@ -3865,7 +3867,12 @@ describe('auto-compact window guard (start floor)', () => {
     const cfg = loadConfig();
     const figures = { base: 116000, fresh: 36000, compactUnits: 230000 };
     const sid = 'compacty';
-    const compact = () => appendBuffer(sid, { t: 'compact', ts: Date.now() });
+    // one compaction as the hooks log it: PreCompact's marker, then SessionStart source=compact and its marker
+    const compact = (id = sid) => {
+      appendBuffer(id, { t: 'compact', ts: Date.now() });
+      appendBuffer(id, { t: 'start', ts: Date.now(), cwd: '/work/app', source: 'compact' });
+      appendBuffer(id, { t: 'compact', ts: Date.now() });
+    };
     for (let i = 0; i < 3; i++) compact();
     expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toBeUndefined(); // 3 < 4
     compact();
@@ -3880,7 +3887,7 @@ describe('auto-compact window guard (start floor)', () => {
     expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toContain('compacted 12 times');
     // No figures, no fresh data, or a restart close to a new chat: nothing to say.
     expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), null)).toBeUndefined();
-    for (let i = 0; i < 5; i++) appendBuffer('other', { t: 'compact', ts: Date.now() });
+    for (let i = 0; i < 5; i++) compact('other');
     expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), { ...figures, fresh: 0 })).toBeUndefined();
     expect(compactNotice(cfg, 'other', 'claude-opus-5-5', Date.now(), { ...figures, fresh: 100000 })).toBeUndefined();
     expect(compactNotice({ ...cfg, compactAlert: { enabled: false, after: 4 } }, 'other', 'claude-opus-5-5', Date.now(), figures)).toBeUndefined();
@@ -4083,7 +4090,7 @@ describe('other apps: Antigravity and Codex hooks', () => {
     const ex = await import('../src/agents/exec.js');
     let out = '';
     const spy = (process.stdout.write as any).bind(process.stdout);
-    (process.stdout as any).write = (c: any) => ((out += String(c)), true);
+    (process.stdout as any).write = (c: any, done?: () => void) => ((out += String(c)), done?.(), true);
     let code1 = 0;
     let code2 = 0;
     try {
@@ -4415,7 +4422,7 @@ describe('proof gate', () => {
     say('Fixed the off by one; all tests pass now.');
     const out: any = await runHook('stop', { session_id: sid, cwd, transcript_path: t });
     expect(out.decision).toBe('block');
-    expect(out.reason).toMatch(/nothing ran after your last edit \(a\.js\)/);
+    expect(out.reason).toMatch(/no successful command or check ran after your last edit \(a\.js\)/);
     // Once per turn: the second stop is let through.
     expect(await runHook('stop', { session_id: sid, cwd, transcript_path: t })).toBeNull();
 

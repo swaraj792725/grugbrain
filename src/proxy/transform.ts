@@ -94,6 +94,7 @@ export function transformRequest(body: any, opts: TransformOptions): TransformRe
           if (first === undefined) seen.set(h, mi);
         }
         let current = original;
+        let trim = opts.trim;
         if (opts.testSummaryMinChars && toolNames.get(block.tool_use_id) === 'Bash') {
           const t = summarizeTestOutput(current, opts.testSummaryMinChars);
           if (t.changed) {
@@ -101,10 +102,12 @@ export function transformRequest(body: any, opts: TransformOptions): TransformRe
             report.trimmedResults++;
             report.trimmedChars += current.length - t.text.length;
             current = t.text;
+            // The summary caps itself near 14k chars; a lower trim limit would cut the failures it kept.
+            trim = { ...trim, thresholdChars: Math.max(trim.thresholdChars, 16000) };
           }
         }
         if (opts.trimToolResults) {
-          const r = trimToolOutput(current, opts.trim);
+          const r = trimToolOutput(current, trim);
           if (r.changed) {
             set(r.text);
             report.trimmedResults++;

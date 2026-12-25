@@ -22,6 +22,12 @@ import { estimateTokens } from './tokens.js';
 const NON_CODE = /\.(md|mdx|txt|rst|lock|log|png|jpe?g|gif|webp|svg|ico|pdf|csv)$/i;
 const FAIL_LINE = /\b(error|fail(ed|ure|ing)?|assert(ion)?|expected|received|exception|traceback|panic|cannot|not found|undefined|TS\d{4}|E\d{4})\b|✗|✖|×|^\s*at .+:\d+|^\s*File ".+", line \d+/i;
 const MAX_CHARS = 1800;
+/** Below the Stop hook's own 120 s, with room for the metering that runs first: a killed hook records nothing. */
+const MAX_TIMEOUT_SEC = 100;
+/** How long a project's known failure is still treated as "already failing before this session". */
+const KNOWN_FAIL_MS = 7 * 24 * 3600 * 1000;
+/** The check never got to judge the code (no interpreter, runner or tests). */
+const ENV_ERROR = /No module named pytest|command not found/;
 
 function readJson(file: string): any {
   try {
@@ -29,6 +35,29 @@ function readJson(file: string): any {
   } catch {
     return null;
   }
+}
+
+/**
+ * A solution-style tsconfig (`files: []` plus references) makes `tsc --noEmit` check nothing and exit 0.
+ * `tsc -b --noEmit` checks the references but needs TypeScript 5.6; older: no type check rather than a fake pass.
+ */
+function tscCheck(cwd: string): string | null {
+  let cfg: any = null;
+  try {
+    // tsconfig is JSON with comments and trailing commas; strings are matched first so "@/*" survives.
+    const raw = fs.readFileSync(path.join(cwd, 'tsconfig.json'), 'utf8');
+    cfg = JSON.parse(
+      raw
+        .replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, str) => str || '')
+        .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_m, str) => str || '')
+    );
+  } catch {
+    /* unreadable: tsc itself will say so */
+  }
+  const solution = Array.isArray(cfg?.files) && !cfg.files.length && Array.isArray(cfg.references) && cfg.references.length > 0 && !cfg.include;
+  if (!solution) return 'node_modules/.bin/tsc --noEmit';
+  const [major, minor] = String(readJson(path.join(cwd, 'node_modules', 'typescript', 'package.json'))?.version || '').split('.').map(Number);
+  return major > 5 || (major === 5 && minor >= 6) ? 'node_modules/.bin/tsc -b --noEmit' : null;
 }
 
 /** The command that checks this project, or null. Only fast, standard checks; `quality.verifyCommand` overrides. */
@@ -43,7 +72,10 @@ export function detectCheck(cwd: string, override = ''): string | null {
     if (/(^|\s)(-r|--recursive)(\s|$)|\bturbo run\b|\bnx run-many\b|\blerna run\b/.test(`${scripts.typecheck || ''} ${scripts.test || ''}`)) return null;
     const parts: string[] = [];
     if (scripts.typecheck) parts.push('npm run -s typecheck');
-    else if (has('tsconfig.json') && has('node_modules/.bin/tsc')) parts.push('node_modules/.bin/tsc --noEmit');
+    else if (has('tsconfig.json') && has('node_modules/.bin/tsc')) {
+      const tsc = tscCheck(cwd);
+      if (tsc) parts.push(tsc);
+    }
     const test = String(scripts.test || '');
     if (test && !/no test specified/.test(test)) parts.push('npm test --silent');
     if (parts.length) return parts.join(' && ');
@@ -51,14 +83,24 @@ export function detectCheck(cwd: string, override = ''): string | null {
   }
   if (has('Cargo.toml')) return 'cargo check -q';
   if (has('go.mod')) return 'go vet ./...';
-  if (has('pytest.ini') || has('tox.ini') || has('conftest.py') || (has('pyproject.toml') && /pytest/.test(fs.readFileSync(path.join(cwd, 'pyproject.toml'), 'utf8')))) return 'python -m pytest -x -q';
+  if (has('pytest.ini') || has('tox.ini') || has('conftest.py') || (has('pyproject.toml') && /pytest/.test(fs.readFileSync(path.join(cwd, 'pyproject.toml'), 'utf8')))) {
+    // The project's own venv first; plain `python` does not exist on a stock macOS.
+    const venv = ['.venv/bin/python', 'venv/bin/python'].find(has);
+    return `${venv || 'python3'} -m pytest -x -q`;
+  }
   return null;
 }
 
-/** Files edited since the last prompt (this turn), inside the project, that are code. */
-export function editedThisTurn(events: BufferEvent[], cwd: string): string[] {
+/** Index of the event that opened this turn (a typed prompt or a turn the app started), or -1. */
+export function turnStart(events: BufferEvent[]): number {
   let i = events.length - 1;
-  while (i >= 0 && events[i].t !== 'prompt') i--;
+  while (i >= 0 && events[i].t !== 'prompt' && events[i].t !== 'turn') i--;
+  return i;
+}
+
+/** Files edited in this turn, inside the project, that are code. */
+export function editedThisTurn(events: BufferEvent[], cwd: string): string[] {
+  const i = turnStart(events);
   const root = path.resolve(cwd) + path.sep;
   const out = new Set<string>();
   for (const e of events.slice(i + 1)) {
@@ -112,6 +154,8 @@ export type CheckRunner = (cmd: string, cwd: string, timeoutMs: number) => RunRe
 export interface VerifyResult {
   block: boolean;
   reason?: string;
+  /** A line for the user only: the check is red but Claude is not sent back. */
+  notice?: string;
 }
 
 /**
@@ -125,21 +169,23 @@ export async function verifyAtStop(cfg: GrugConfig, sid: string, cwd: string, no
   const files = editedThisTurn(events, cwd);
   if (!files.length) return { block: false };
   const sig = signature(files);
-  let lastPrompt = events.length - 1;
-  while (lastPrompt >= 0 && events[lastPrompt].t !== 'prompt') lastPrompt--;
-  const turn = events.slice(lastPrompt + 1).filter((e): e is Extract<BufferEvent, { t: 'verify' }> => e.t === 'verify');
-  if (turn.some((v) => v.sig === sig)) return { block: false }; // these exact edits were already checked
+  const turn = events.slice(turnStart(events) + 1).filter((e): e is Extract<BufferEvent, { t: 'verify' }> => e.t === 'verify');
+  const stillRed = (c: string | null): VerifyResult => (c ? { block: false, notice: `grugbrain: \`${c}\` still fails after this turn's edits` } : { block: false });
+  const lastRed = turn[turn.length - 1]?.ok === false;
+  // These exact edits were already checked.
+  if (turn.some((v) => v.sig === sig)) return lastRed ? stillRed(detectCheck(cwd, q.verifyCommand)) : { block: false };
   const failedRounds = turn.filter((v) => v.ok === false).length;
-  if (failedRounds >= q.verifyMaxRounds) return { block: false };
+  if (failedRounds >= q.verifyMaxRounds) return stillRed(detectCheck(cwd, q.verifyCommand));
   const cmd = detectCheck(cwd, q.verifyCommand);
   if (!cmd) return { block: false };
-  if (isSlow(cwd, cmd, q.verifyTimeoutSec, q.verifySlowSec)) return { block: false };
-  const release = acquireLock(now, q.verifyTimeoutSec);
+  const limit = Math.min(q.verifyTimeoutSec, MAX_TIMEOUT_SEC);
+  if (isSlow(cwd, cmd, limit, q.verifySlowSec)) return { block: false };
+  const release = acquireLock(now, limit);
   if (!release) return { block: false }; // another session's check is running: never stack them
   const t0 = Date.now();
   let r: RunResult;
   try {
-    r = await run(cmd, cwd, q.verifyTimeoutSec * 1000);
+    r = await run(cmd, cwd, limit * 1000);
   } finally {
     release();
   }
@@ -147,9 +193,15 @@ export async function verifyAtStop(cfg: GrugConfig, sid: string, cwd: string, no
   if (r.timedOut || r.status === null) {
     appendBuffer(sid, { t: 'verify', ts: now, sig, ok: null, ms });
     if (r.timedOut) {
-      markSlow(cwd, cmd, q.verifyTimeoutSec, now);
-      recordActivity({ kind: 'verify', msg: `Check \`${cmd}\` ran past ${q.verifyTimeoutSec}s; stopped it and will skip it in this project (set quality.verifyCommand to a faster check)`, tokens: 0, project: path.basename(cwd) });
+      markSlow(cwd, cmd, limit, now);
+      recordActivity({ kind: 'verify', msg: `Check \`${cmd}\` ran past ${limit}s; stopped it and will skip it in this project (set quality.verifyCommand to a faster check)`, tokens: 0, project: path.basename(cwd) });
     }
+    return { block: false };
+  }
+  // pytest exits 5 when it collected no tests.
+  if (r.status !== 0 && (r.status === 126 || r.status === 127 || ENV_ERROR.test(r.output) || (r.status === 5 && cmd.includes('pytest')))) {
+    appendBuffer(sid, { t: 'verify', ts: now, sig, ok: null, ms });
+    recordActivity({ kind: 'verify', msg: `Check \`${cmd}\` could not run here (exit ${r.status}); not counted (set quality.verifyCommand)`, tokens: 0, project: path.basename(cwd) });
     return { block: false };
   }
   if (noteDuration(cwd, cmd, ms, q.verifySlowSec, now))
@@ -161,19 +213,31 @@ export async function verifyAtStop(cfg: GrugConfig, sid: string, cwd: string, no
     });
   if (r.status === 0) {
     appendBuffer(sid, { t: 'verify', ts: now, sig, ok: true, ms });
+    forgetFailure(cwd);
     recordActivity({ kind: 'verify', msg: `Checked the edits before finishing: \`${cmd}\` passed (${(ms / 1000).toFixed(1)}s)`, tokens: 0, project: path.basename(cwd) });
     return { block: false };
   }
   const excerpt = failureExcerpt(r.output);
-  // Same failure as one already shown this session (any earlier round or prompt): Claude has seen it, it is most likely
-  // not caused by these edits. Sending it back again would only burn a full-context turn.
+  // Same failure as one already shown since the check last passed (any earlier round or prompt): Claude has seen it, it
+  // is most likely not caused by these edits. Sending it back again would only burn a full-context turn.
   const fp = createHash('sha1').update(excerpt.replace(/\d+(\.\d+)?\s*(ms|s)\b/g, '').replace(/\d+/g, '#')).digest('hex').slice(0, 12);
-  const seen = events.some((e) => e.t === 'verify' && e.ok === false && e.fp === fp);
+  let passed = events.length - 1;
+  while (passed >= 0) {
+    const e = events[passed];
+    if (e.t === 'verify' && e.ok === true) break;
+    passed--;
+  }
+  const seen = events.slice(passed + 1).some((e) => e.t === 'verify' && e.ok === false && e.fp === fp);
   appendBuffer(sid, { t: 'verify', ts: now, sig, ok: false, ms, fp });
   if (seen) {
     recordActivity({ kind: 'verify', msg: `Check \`${cmd}\` fails the same way as before; not sending Claude back again`, tokens: 0, project: path.basename(cwd) });
-    return { block: false };
+    return stillRed(cmd);
   }
+  if (knownFailure(cwd, cmd, fp, now)) {
+    recordActivity({ kind: 'verify', msg: `Check \`${cmd}\` was already failing before this session; not sending Claude back`, tokens: 0, project: path.basename(cwd) });
+    return { block: false, notice: `grugbrain: \`${cmd}\` was already failing before this session` };
+  }
+  rememberFailure(cwd, cmd, fp, now);
   const round = failedRounds + 1;
   const reason =
     `grugbrain verify: \`${cmd}\` FAILED after your edits (round ${round}/${q.verifyMaxRounds}). Failing output:\n${excerpt}\n` +
@@ -298,6 +362,37 @@ function markSlow(cwd: string, cmd: string, timeoutSec: number, now: number): vo
   } catch {
     /* best-effort */
   }
+}
+
+function failFile(): string {
+  return path.join(grugHome(), 'verify-fail.json');
+}
+
+/** The last failure Claude was sent back for in each project, so a new session is not sent back for it again. */
+function knownFailure(cwd: string, cmd: string, fp: string, now: number): boolean {
+  const e = (readJson(failFile()) || {})[path.resolve(cwd)];
+  return !!e && e.cmd === cmd && e.fp === fp && now - e.ts < KNOWN_FAIL_MS;
+}
+
+function writeFailures(all: Record<string, unknown>): void {
+  try {
+    fs.mkdirSync(grugHome(), { recursive: true });
+    fs.writeFileSync(failFile(), JSON.stringify(all, null, 2));
+  } catch {
+    /* best-effort */
+  }
+}
+
+function rememberFailure(cwd: string, cmd: string, fp: string, now: number): void {
+  writeFailures({ ...(readJson(failFile()) || {}), [path.resolve(cwd)]: { cmd, fp, ts: now } });
+}
+
+function forgetFailure(cwd: string): void {
+  const all = readJson(failFile());
+  const key = path.resolve(cwd);
+  if (!all?.[key]) return;
+  delete all[key];
+  writeFailures(all);
 }
 
 function alive(pid: number): boolean {

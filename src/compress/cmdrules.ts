@@ -58,7 +58,7 @@ const RULES: Rule[] = [
   {
     name: 'docker',
     cmd: /\bdocker(\s+compose)?\s+(build|buildx|pull|push|compose\s+build|up)\b|\bdocker-compose\b/,
-    noise: [/^#\d+ (\[.*\] )?(resolve|load|transferring|sha256:|CACHED|DONE|extracting|exporting|writing|naming|\d+\.\d+ )/, /^\s*[0-9a-f]{12}: (Waiting|Pulling fs layer|Verifying Checksum|Download complete|Pull complete|Already exists|Layer already exists|Preparing|Pushed)\b/, /^#\d+ sha256:/]
+    noise: [/^#\d+ (\[.*\] )?(resolve|load|transferring|sha256:|CACHED|DONE|extracting|exporting|writing|naming)/, /^\s*[0-9a-f]{12}: (Waiting|Pulling fs layer|Verifying Checksum|Download complete|Pull complete|Already exists|Layer already exists|Preparing|Pushed)\b/, /^#\d+ sha256:/]
   },
   {
     name: 'git',
@@ -73,7 +73,9 @@ const RULES: Rule[] = [
 ];
 
 /** Anything that looks like a problem is never treated as noise. */
-const SIGNAL = /\b(error|errors|fail|failed|failure|fatal|panic|exception|traceback|denied|cannot|can't|not found|unable|conflict|vulnerabilit(y|ies)|ERR!)\b|^\s*(warning|warn)\b/i;
+const SIGNAL = /\b(error|errors|fail|failed|failure|fatal|panic|exception|traceback|denied|cannot|can't|not found|unable|conflict|vulnerabilit(y|ies))\b|\bERR!|^\s*(warning|warn)\b/i;
+/** CamelCase names (AssertionError). Case-sensitive, or `thiserror` would match. */
+const EXCEPTION = /\b\w+(Error|Exception)\b/;
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
@@ -123,7 +125,7 @@ export function applyCommandRules(cmd: string, raw: string, minChars = 1500): Ru
       continue;
     }
     const isNoise = rules.some((r) => r.noise.some((n) => n.test(line)));
-    if (isNoise && !SIGNAL.test(line)) {
+    if (isNoise && !SIGNAL.test(line) && !EXCEPTION.test(line)) {
       run++;
       dropped++;
       continue;

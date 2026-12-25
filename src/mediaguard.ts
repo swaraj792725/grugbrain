@@ -34,14 +34,21 @@ export const SCREENSHOT_GUIDANCE =
   'once per batch of changes, and crop or zoom to the part you need.]';
 
 /** Stable key for "the same screenshot request", or null when this call is not a screenshot. */
-export function screenshotKey(tool: string, input: any): string | null {
+export function screenshotKey(tool: string, input: any, agent?: string): string | null {
   if (!/^mcp__/i.test(tool)) return null;
   const last = tool.split('__').pop() || '';
   const byName = /screenshot|screen_shot|capture_screen|take_snapshot_image/i.test(last);
   const byAction = String(input?.action || '').toLowerCase() === 'screenshot';
   if (!byName && !byAction) return null;
-  const stable = JSON.stringify(input || {}, Object.keys(input || {}).sort());
-  return createHash('sha1').update(tool + '|' + stable).digest('hex').slice(0, 12);
+  // A subagent has its own context: the main chat's screenshot is not in it.
+  return createHash('sha1').update(`${agent || 'main'}|${tool}|${stableJson(input || {})}`).digest('hex').slice(0, 12);
+}
+
+/** JSON with the keys sorted at every level (a replacer array would drop nested keys). */
+function stableJson(v: any): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (!v || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
 }
 
 /** Read-only MCP calls do not change the page, so a screenshot after them is still a repeat. */
@@ -92,7 +99,7 @@ export function mediaPreTool(cfg: GrugConfig, input: MediaInput, sid: string, cw
 
   // 1. A screenshot that would show the page exactly as the last one did.
   if (mg.dedupeScreenshots) {
-    const key = screenshotKey(tool, ti);
+    const key = screenshotKey(tool, ti, input.agent_id);
     if (key) {
       const ev = epoch(readBuffer(sid));
       let last = -1;
@@ -106,7 +113,7 @@ export function mediaPreTool(cfg: GrugConfig, input: MediaInput, sid: string, cw
       if (last < 0) return null;
       const shot = ev[last] as Extract<BufferEvent, { t: 'shot' }>;
       const after = ev.slice(last + 1);
-      const changed = after.some((e) => (e.t === 'file' && e.op === 'edit') || e.t === 'cmd' || (e.t === 'mcp' && !e.ro));
+      const changed = after.some((e) => (e.t === 'file' && e.op === 'edit') || e.t === 'cmd' || e.t === 'prompt' || (e.t === 'mcp' && !e.ro));
       const asked = after.some((e) => e.t === 'skip' && e.key === 'shot|' + key);
       if (changed || asked || now - shot.ts > SCREENSHOT_TTL_MS) return null;
       appendBuffer(sid, { t: 'skip', ts: now, key: 'shot|' + key });
@@ -259,7 +266,7 @@ export function mediaPostTool(cfg: GrugConfig, input: MediaInput, sid: string, n
   if (tokens) appendBuffer(sid, { t: 'img', ts: now, tokens, src: isMcp ? tool.split('__').pop() || 'mcp' : 'read' });
 
   if (!isMcp) return null;
-  const key = screenshotKey(tool, ti);
+  const key = screenshotKey(tool, ti, input.agent_id);
   if (!key) {
     appendBuffer(sid, { t: 'mcp', ts: now, name: tool, ro: isReadOnlyTool(tool) });
     return null;

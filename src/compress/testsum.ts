@@ -71,6 +71,20 @@ function summarizeCompiler(lines: string[]): TestSummary | null {
   return null;
 }
 
+/** The output without tsc diagnostics and their indented continuation lines. */
+function withoutDiagnostics(lines: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0, left = 0; i < lines.length; i++) {
+    if (TSC_ERR.test(lines[i])) left = 3;
+    else if (left > 0 && /^\s{2,}\S/.test(lines[i])) left--;
+    else {
+      left = 0;
+      out.push(lines[i]);
+    }
+  }
+  return out;
+}
+
 export function summarizeTestOutput(raw: string, minChars = 3000): TestSummary {
   const none = (framework: string | null = null): TestSummary => ({
     text: raw, changed: false, framework, failures: 0, keptLines: 0, totalLines: 0
@@ -80,7 +94,18 @@ export function summarizeTestOutput(raw: string, minChars = 3000): TestSummary {
   const lines = text.split('\n');
 
   const compiler = summarizeCompiler(lines);
-  if (compiler) return compiler;
+  if (compiler) {
+    // A test run in the same output (`npm test; tsc`) is summarized on its own, not thrown away.
+    const rest = withoutDiagnostics(lines).join('\n');
+    if (!RUNNERS.some((r) => r.detect.test(rest))) return compiler;
+    const tests = summarizeTestOutput(rest, minChars);
+    return {
+      ...compiler,
+      text: `${tests.text}\n\n${compiler.text}`,
+      failures: compiler.failures + tests.failures,
+      keptLines: compiler.keptLines + (tests.changed ? tests.keptLines : rest.split('\n').length)
+    };
+  }
 
   const runner = RUNNERS.find((r) => r.detect.test(text));
   if (!runner) return none();
@@ -135,9 +160,10 @@ export function summarizeTestOutput(raw: string, minChars = 3000): TestSummary {
   if (prev < lines.length - 1) out.push(`  … ${lines.length - 1 - prev} line(s) omitted`);
 
   let result = out.join('\n');
-  if (result.length > 14000) result = result.slice(0, 10000) + '\n  … [grug: failure details truncated; re-run a single failing test for the rest]\n' + result.slice(-3000);
+  const truncated = result.length > 14000;
+  if (truncated) result = result.slice(0, 10000) + '\n  … [grug: failure details truncated; re-run a single failing test for the rest]\n' + result.slice(-3000);
   if (result.length > text.length * 0.7) return none(runner.name);
-  const header = `[grug: summarized ${runner.name} output: ${failures ? 'every failure kept in full' : 'no failures found'}, ${lines.length - idx.length} passing/noise lines dropped]`;
+  const header = `[grug: summarized ${runner.name} output: ${truncated ? 'failure details truncated, see the full output' : failures ? 'every failure kept in full' : 'no failures found'}, ${lines.length - idx.length} passing/noise lines dropped]`;
   return {
     text: `${header}\n${result}`,
     changed: true,

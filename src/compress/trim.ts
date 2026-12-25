@@ -20,8 +20,30 @@ export interface TrimResult {
   removedChars: number;
 }
 
-const SIGNAL_RE = /\b(error|errors|fail|failed|failure|fatal|panic|exception|traceback|warn|warning|denied|cannot|can't|not found|undefined|timeout)\b/i;
+// Strong lines are failures; weak ones only fill the room left over. "×" counts only at a line start: `[×5]` is our own marker.
+const STRONG_RE = /\b(error|errors|fail|failed|failure|fatal|panic|exception|traceback)\b|\bERR!|[✗✘✕✖❌]|^\s*×\s/i;
+/** CamelCase names (NullPointerException). Case-sensitive, or `thiserror` would match. */
+const EXCEPTION_RE = /\w+(Error|Exception)\b/;
+const WEAK_RE = /\b(warn|warning|denied|cannot|can't|not found|undefined|timeout)\b/i;
 const MAX_SIGNAL_LINES = 20;
+const LAST_STRONG_LINES = 8;
+
+/** Up to 20 problem lines of the hidden part, failures first, in their original order. */
+function problemLines(lines: string[]): { keep: string[]; more: number } {
+  const strong: number[] = [];
+  const weak: number[] = [];
+  lines.forEach((l, i) => {
+    if (STRONG_RE.test(l) || EXCEPTION_RE.test(l)) strong.push(i);
+    else if (WEAK_RE.test(l)) weak.push(i);
+  });
+  // The first errors name the cause and the last ones the outcome: keep both ends.
+  const picked = strong.length > MAX_SIGNAL_LINES ? [...strong.slice(0, MAX_SIGNAL_LINES - LAST_STRONG_LINES), ...strong.slice(-LAST_STRONG_LINES)] : strong;
+  const all = [...picked, ...weak.slice(0, MAX_SIGNAL_LINES - picked.length)].sort((a, b) => a - b);
+  return {
+    keep: all.map((i) => (lines[i].length > 300 ? lines[i].slice(0, 300) + '…' : lines[i])),
+    more: strong.length + weak.length - all.length
+  };
+}
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)/g;
 
@@ -33,7 +55,8 @@ export function looksLikeFileRead(text: string): boolean {
 }
 
 export function trimToolOutput(text: string, opts: TrimOptions): TrimResult {
-  if (!text || text.length < 400 || looksLikeFileRead(text)) {
+  // A cut image data URL is no image at all.
+  if (!text || text.length < 400 || text.startsWith('data:image/') || looksLikeFileRead(text)) {
     return { text, changed: false, removedChars: 0 };
   }
   let t = text.replace(ANSI_RE, '');
@@ -67,7 +90,7 @@ export function trimToolOutput(text: string, opts: TrimOptions): TrimResult {
     const cut = t.slice(h, s);
     const cutLines = cut.split('\n').length;
     // Lines that look like problems survive the cut, so a failure in the middle is never hidden.
-    const keep = cut.split('\n').filter((l) => SIGNAL_RE.test(l)).slice(0, MAX_SIGNAL_LINES).map((l) => (l.length > 300 ? l.slice(0, 300) + '…' : l));
+    const { keep, more } = problemLines(cut.split('\n'));
     let where: string | null = null;
     try {
       where = opts.saveFull ? opts.saveFull(text) : null;
@@ -78,7 +101,7 @@ export function trimToolOutput(text: string, opts: TrimOptions): TrimResult {
     t =
       t.slice(0, h) +
       `\n\n[grug: ${cutLines} lines (${cut.length} chars) hidden here. ${recover}]\n` +
-      (keep.length ? `[grug: problem lines from the hidden part]\n${keep.join('\n')}\n` : '') +
+      (keep.length ? `[grug: problem lines from the hidden part]\n${keep.join('\n')}\n${more ? `[grug: +${more} more matching lines not shown]\n` : ''}` : '') +
       `\n` +
       t.slice(s);
   }

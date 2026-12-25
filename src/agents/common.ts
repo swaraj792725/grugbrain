@@ -21,8 +21,7 @@ export function reword(client: Client, text: string): string {
       .replace(/\bA ranged Read\b/g, 'A ranged view_file')
       .replace(/\bGrep\b/g, 'grep_search')
       .replace(/\bone Bash call\b/g, 'one command')
-      .replace(/\s*\((?:that|a ranged view_file) also satisfies Edit\)/g, '')
-      .replace(/the grugbrain outline tool/gi, 'the grugbrain outline MCP tool');
+      .replace(/\s*\((?:that|a ranged view_file) also satisfies Edit\)/g, '');
   }
   return text
     .replace(/repeat the same Read and it will be allowed/g, 'repeat the same command and it will be allowed')

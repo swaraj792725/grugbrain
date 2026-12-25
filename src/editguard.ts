@@ -12,6 +12,29 @@ import { createRequire } from 'node:module';
 
 const MAX_BYTES = 1_500_000;
 
+// JSON with comments and trailing commas by convention: tsc and editors accept them, JSON.parse does not.
+const JSONC_NAME = /^(?:(?:ts|js)config.*\.json|\.?devcontainer\.json|\.eslintrc\.json)$/i;
+const JSONC_DIR = /(?:^|[\\/])\.(?:vscode|devcontainer)[\\/]/;
+
+// Only used when a .js file fails node --check: is it a dialect node cannot read?
+const JSX_LIKE = /<\/[A-Za-z]|\/>|<>/;
+const FLOW_PRAGMA = /(?:\/\/|\/\*+)\s*@flow\b/;
+const FLOW_LIKE = /^\s*(?:import|export)\s+type\s|(?:\(\s*|\)\s*)(?:\w+\??\s*)?:\s*\??(?:string|number|boolean|mixed|void|any|[A-Z]\w*)\b/m;
+
+// compile() instead of py_compile: no __pycache__ in the user's project. Exit 1 only for a real syntax error;
+// an interpreter too old for match (3.10) or except* (3.11) says nothing about code that uses them.
+const PY_CHECK = `import re, sys, traceback
+src = open(sys.argv[1], 'rb').read()
+try:
+    compile(src, sys.argv[1], 'exec', dont_inherit=True)
+except (SyntaxError, ValueError) as e:
+    v = sys.version_info
+    if (v < (3, 10) and re.search(rb'(?m)^[ \\t]*match\\b.*:[ \\t]*(#.*)?\\r?$', src)) or (v < (3, 11) and re.search(rb'(?m)^[ \\t]*except[ \\t]*\\*', src)):
+        sys.exit(0)
+    sys.stderr.write(''.join(traceback.format_exception_only(type(e), e)))
+    sys.exit(1)
+`;
+
 function run(cmd: string, args: string[], cwd: string): { status: number | null; out: string; missing: boolean } {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', timeout: 4000, env: { ...process.env, GRUG_DISABLE: '1' } });
   return { status: r.status, out: `${r.stderr || ''}${r.stdout || ''}`.trim(), missing: (r.error as any)?.code === 'ENOENT' };
@@ -33,36 +56,45 @@ export function syntaxError(file: string, cwd: string): string | null {
   if (!st.isFile() || st.size > MAX_BYTES) return null;
   const ext = path.extname(file).toLowerCase();
   if (ext === '.json') {
+    if (JSONC_NAME.test(path.basename(file)) || JSONC_DIR.test(path.relative(cwd, file))) return null;
     try {
-      JSON.parse(fs.readFileSync(file, 'utf8'));
+      JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
       return null;
     } catch (e: any) {
       return `invalid JSON: ${String(e.message).slice(0, 200)}`;
     }
   }
   if (ext === '.py') {
-    const r = run('python3', ['-m', 'py_compile', file], cwd);
-    return r.missing || r.status === 0 ? null : short(r.out);
+    // The project's own interpreter knows its syntax best. -I -S: nothing from the project or its packages is imported.
+    const args = ['-I', '-S', '-c', PY_CHECK, file];
+    const venv = path.join(cwd, '.venv', 'bin', 'python');
+    let r = run(fs.existsSync(venv) ? venv : 'python3', args, cwd);
+    if (r.missing) r = run('python3', args, cwd);
+    return r.status === 1 ? short(r.out) : null;
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
     const r = run(process.execPath, ['--check', file], cwd);
     if (r.status === 0) return null;
+    let out = r.out;
     // Node < 20 parses a .js file in a non-module package as CommonJS, so valid ESM fails; check it as .mjs.
     if (ext === '.js' && /ES module|import statement outside a module|Unexpected token 'export'/.test(r.out)) {
       const tmp = path.join(os.tmpdir(), `grug-check-${process.pid}-${Date.now()}.mjs`);
       try {
         fs.copyFileSync(file, tmp);
         const m = run(process.execPath, ['--check', tmp], cwd);
-        return m.status === 0 ? null : short(m.out.split(tmp).join(file));
+        if (m.status === 0) return null;
+        out = m.out.split(tmp).join(file);
       } catch {
         return null;
       } finally {
         fs.rmSync(tmp, { force: true });
       }
     }
-    return short(r.out);
+    return ext === '.js' ? dialectError(file, cwd, short(out)) : short(out);
   }
   if (ext === '.sh' || ext === '.bash') {
+    // bash cannot judge a script whose shebang names zsh or fish.
+    if (/^#!.*\b(?:zsh|fish)\b/.test(fs.readFileSync(file, 'utf8'))) return null;
     const r = run('bash', ['-n', file], cwd);
     return r.missing || r.status === 0 ? null : short(r.out);
   }
@@ -70,17 +102,35 @@ export function syntaxError(file: string, cwd: string): string | null {
   return null;
 }
 
-/** Syntactic diagnostics via the project's own TypeScript (no type check: fast, no false alarms from config). */
-function tsSyntax(file: string, cwd: string): string | null {
-  let ts: any;
+/** node rejected a .js file: JSX and Flow are valid to the project's bundler, so judge those another way. */
+function dialectError(file: string, cwd: string, nodeError: string): string | null {
+  let src: string;
   try {
-    ts = createRequire(path.join(cwd, 'noop.js'))('typescript');
+    src = fs.readFileSync(file, 'utf8');
   } catch {
-    return null; // no TypeScript in this project: nothing to judge with
+    return null;
   }
+  if (FLOW_PRAGMA.test(src)) return null;
+  const jsx = JSX_LIKE.test(src);
+  if (!jsx && !FLOW_LIKE.test(src)) return nodeError; // plain JavaScript: node is right
+  return loadTs(cwd) ? tsSyntax(file, cwd, `${file}.jsx`) : null;
+}
+
+function loadTs(cwd: string): any {
+  try {
+    return createRequire(path.join(cwd, 'noop.js'))('typescript');
+  } catch {
+    return null;
+  }
+}
+
+/** Syntactic diagnostics via the project's own TypeScript (no type check: fast, no false alarms from config). */
+function tsSyntax(file: string, cwd: string, fileName = file): string | null {
+  const ts = loadTs(cwd);
+  if (!ts) return null; // no TypeScript in this project: nothing to judge with
   try {
     const src = fs.readFileSync(file, 'utf8');
-    const out = ts.transpileModule(src, { fileName: file, reportDiagnostics: true, compilerOptions: { jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ES2022 } });
+    const out = ts.transpileModule(src, { fileName, reportDiagnostics: true, compilerOptions: { jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ES2022 } });
     const errs = (out.diagnostics || []).filter((d: any) => d.category === ts.DiagnosticCategory.Error).slice(0, 5);
     if (!errs.length) return null;
     return errs

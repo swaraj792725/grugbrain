@@ -14,6 +14,9 @@ export interface JsonCompact {
 
 const FULL_ITEMS = 3;
 const MAX_LIST_LINES = 120;
+const MAX_IDENTITY_CHARS = 200;
+/** Integers past 2^53 (64-bit ids): JSON.parse would silently round them. */
+const BIG_INT = /[:\[,]\s*-?\d{16,}/;
 const IDENTITY = ['id', 'number', 'name', 'full_name', 'title', 'login', 'path', 'key', 'sha', 'state', 'status', 'type', 'html_url', 'url', 'label', 'email', 'slug'];
 const URL_NOISE = /_url$/;
 const KEEP_URLS = new Set(['html_url', 'url', 'clone_url']);
@@ -39,14 +42,22 @@ function clean(v: any, depth = 0): any {
 function identity(item: any): string {
   if (item === null || typeof item !== 'object') return String(item).slice(0, 160);
   const parts: string[] = [];
+  const used = new Set<string>();
   for (const k of IDENTITY) {
     const val = item[k];
     if (val === undefined || val === null || typeof val === 'object') continue;
     parts.push(`${k}=${String(val).slice(0, 80)}`);
+    used.add(k);
     if (parts.length >= 5) break;
   }
-  if (!parts.length) for (const [k, val] of Object.entries(item).slice(0, 4)) if (typeof val !== 'object') parts.push(`${k}=${String(val).slice(0, 60)}`);
-  return parts.join(' ');
+  // The other plain fields too, while the line stays short: they are often what was asked for.
+  let line = parts.join(' ');
+  for (const [k, val] of Object.entries(item)) {
+    if (used.has(k) || isEmpty(val) || typeof val === 'object' || (URL_NOISE.test(k) && !KEEP_URLS.has(k))) continue;
+    const next = `${line}${line ? ' ' : ''}${k}=${String(val).slice(0, 60)}`;
+    if (next.length <= MAX_IDENTITY_CHARS) line = next;
+  }
+  return line;
 }
 
 /** Find the main array: the payload itself, or the largest array one level down ({items:[...]}). */
@@ -63,7 +74,7 @@ function findList(v: any): { list: any[]; wrap: (l: any[]) => any } | null {
 export function compactJson(raw: string, minChars = 12000, minItems = 20): JsonCompact {
   const none: JsonCompact = { text: raw, changed: false, items: 0 };
   const s = raw.trim();
-  if (s.length < minChars || (s[0] !== '[' && s[0] !== '{')) return none;
+  if (s.length < minChars || (s[0] !== '[' && s[0] !== '{') || BIG_INT.test(s)) return none;
   let parsed: any;
   try {
     parsed = JSON.parse(s);
