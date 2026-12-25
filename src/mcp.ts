@@ -24,13 +24,14 @@ import { estimateImageTokens, hasTool, imageSizeOfFile, IMAGE_RE, pdfPageCount, 
 const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_FILE = 5 * 1024 * 1024;
 
-const INSTRUCTIONS = `grugbrain saves tokens. Prefer its tools over reading whole files:
-- outline(path) before reading any large source file; then read_symbol or read_lines for just what you need.
-- repo_map(dir) instead of listing/reading many files to learn a codebase.
-- search(pattern, dir) to locate code before reading.
-- recall(query) to check memory of past sessions before re-exploring; remember(text) for durable facts/decisions.
-- pdf_text(path, pages) to read a PDF as text (cheap); Read pages as images only for scans/figures. video_frames(path) for a frame sheet of a video. media_info(path) to see what a file costs.
-- history(query) to fetch an exact detail from earlier in this project's conversations (e.g. after compaction) instead of guessing.`;
+/**
+ * Sent to Claude Code. Names only the memory tools: in the desktop app a Code session gets the chat set under this
+ * server's name (history, recall, remember are in both), and steering towards the file tools cost more than it
+ * saved (measured, v2.11): they are listed, and Grep plus a ranged Read does the same without a tool lookup.
+ */
+const INSTRUCTIONS = `grugbrain: memory of this project's earlier work.
+- history(query): an exact detail from earlier conversations (an error, a decision, a snippet), e.g. after compaction, instead of guessing.
+- recall(query): notes from past sessions, before re-exploring. remember(text): keep a durable fact or decision.`;
 
 const LEAN_INSTRUCTIONS = `grugbrain: memory of this project's earlier conversations (history, recall) and cheap file outlines (outline).`;
 

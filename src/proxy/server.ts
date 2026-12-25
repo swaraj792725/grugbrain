@@ -38,7 +38,7 @@ export function startProxy(cfg: GrugConfig, port = cfg.port, host = '127.0.0.1')
   const server = http.createServer((req, res) => {
     if (req.url === '/__grug/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, name: 'grugbrain', version: VERSION, uptimeMs: Date.now() - started, served }));
+      res.end(JSON.stringify({ ok: true, name: 'grugbrain', version: VERSION, pid: process.pid, uptimeMs: Date.now() - started, served }));
       return;
     }
     // Route prefixes (used by `grug bench`): /__grug/raw/... = untouched pass-through,

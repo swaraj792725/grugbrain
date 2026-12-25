@@ -25,10 +25,9 @@ import { bridgeDir } from './bridge.js';
 export const MARK = '--from=grugbrain';
 const LEGACY_KEYS = ['token-diet', 'claude-token-saver'];
 const SERVICE_LABEL = 'com.grugbrain.daemon';
-/** The chat server's own name: Code sessions in the desktop app also load the app's servers, and as
- *  'grugbrain' its chat tools shadowed the full set registered in ~/.claude.json. */
-const DESKTOP_SERVER = 'grugbrain-chat';
-const hasDesktopServer = (desk: any): boolean => !!(desk?.mcpServers?.[DESKTOP_SERVER] || desk?.mcpServers?.grugbrain);
+/** An entry a development build wrote for a short time; removed wherever it is met. */
+const RETIRED_DESKTOP_SERVER = 'grugbrain-chat';
+const hasDesktopServer = (desk: any): boolean => !!desk?.mcpServers?.grugbrain;
 
 export interface Step {
   target: string;
@@ -227,8 +226,11 @@ export function installClaudeCode(withProxy: boolean): Step[] {
       const prev = settings.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_BASE_URL;
       const isDefault = !prev || /^https:\/\/api\.anthropic\.com\/?$/.test(prev);
       // grug's URL from before a port change is not a gateway: chaining to it forwards to a port nothing serves.
-      // Installs that did not record it: a bare loopback URL where grug had put its proxy.
-      const old = !!prev && (state.proxyUrl ? prev === state.proxyUrl : !!state.proxyInstalled && /^http:\/\/127\.0\.0\.1:\d+$/.test(prev));
+      // Installs that did not record it: a bare loopback URL where grug had put its proxy, unless something that
+      // is not grug answers there (the user's own local gateway, which stays the upstream).
+      const legacy = () =>
+        !!state.proxyInstalled && prev !== ours && /^http:\/\/127\.0\.0\.1:\d+$/.test(prev!) && probePort(Number(prev!.split(':').pop())).who !== 'other';
+      const old = !!prev && (state.proxyUrl ? prev === state.proxyUrl : legacy());
       if (cfg.upstream === ours || cfg.upstream === state.proxyUrl || (old && cfg.upstream === prev)) {
         steps.push({ target: 'proxy', ok: true, message: `Upstream reset: ${cfg.upstream} was grug itself` });
         cfg.upstream = defaultConfig().upstream;
@@ -292,9 +294,12 @@ export function installDesktop(): Step {
   if (step) return step;
   value.mcpServers = value.mcpServers || {};
   for (const k of LEGACY_KEYS) delete value.mcpServers[k];
-  // GRUG_CLIENT: the chat gets the chat tools (bridge to Code sessions, grug's card), not file tools
-  delete value.mcpServers.grugbrain; // the name older versions used
-  value.mcpServers[DESKTOP_SERVER] = { command: process.execPath, args: [installedCli(), 'mcp'], env: { GRUG_CLIENT: 'claude-desktop' } };
+  // GRUG_CLIENT: the chat gets the chat tools (bridge to Code sessions, grug's card), not file tools.
+  // The name stays 'grugbrain': a new name would reset the approvals the user gave these tools in the app, and
+  // Code sessions there would list both servers. Under one name the app's tools replace the Code set in those
+  // sessions, so nothing grug says to the model may name a tool only one of the two sets has.
+  delete value.mcpServers[RETIRED_DESKTOP_SERVER];
+  value.mcpServers.grugbrain = { command: process.execPath, args: [installedCli(), 'mcp'], env: { GRUG_CLIENT: 'claude-desktop' } };
   const bak = backupFile(file);
   writeJsonAtomic(file, value);
   return { target: 'claude-desktop', ok: true, message: `MCP server added to ${file}${bak ? ` (backup: ${path.basename(bak)})` : ''}. Restart Claude Desktop.` };
@@ -305,19 +310,33 @@ function run(cmd: string, args: string[]): boolean {
   return r.status === 0;
 }
 
-// run with `node -e`: installService is synchronous and proxyHealth is not
-const HEALTH_PROBE = `require('http').get({host:'127.0.0.1',port:+process.argv[1],path:'/__grug/health',timeout:2000},(r)=>{let b='';r.on('data',(d)=>(b+=d)).on('end',()=>{let ok=false;try{ok=JSON.parse(b).name==='grugbrain'}catch{}process.exit(ok?0:1)})}).on('error',()=>process.exit(1)).on('timeout',()=>process.exit(1))`;
+// Run with `node -e`: install is synchronous and proxyHealth is not. Exit 0: a grug daemon answers (its pid on
+// stdout when it says); 2: nothing listens there; 1: something else answers, or it hangs.
+const HEALTH_PROBE = `require('http').get({host:'127.0.0.1',port:+process.argv[1],path:'/__grug/health',timeout:2000},(r)=>{let b='';r.on('data',(d)=>(b+=d)).on('end',()=>{let j={};try{j=JSON.parse(b)||{}}catch{}if(j.name!=='grugbrain')process.exit(1);process.stdout.write(String(j.pid||''),()=>process.exit(0))})}).on('error',(e)=>process.exit(e&&e.code==='ECONNREFUSED'?2:1)).on('timeout',()=>process.exit(1))`;
+
+/** What answers on a local port: a grug daemon (with its pid, when it reports one), nothing, or something else. */
+function probePort(port: number): { who: 'grug' | 'nothing' | 'other'; pid: number } {
+  const r = spawnSync(process.execPath, ['-e', HEALTH_PROBE, String(port)], { encoding: 'utf8', timeout: 8000 });
+  return { who: r.status === 0 ? 'grug' : r.status === 2 ? 'nothing' : 'other', pid: Number(r.stdout) || 0 };
+}
 
 /** Stop a daemon started outside the service (by hand, a hook, the old version): it holds the port with old code. */
 function stopStrayDaemon(): void {
-  let pid = 0;
-  try {
-    pid = Number(fs.readFileSync(paths.pid(), 'utf8'));
-  } catch {
-    return;
+  const probe = probePort(loadConfig().port);
+  if (probe.who !== 'grug') return;
+  let pid = probe.pid; // the holder of the port says who it is
+  if (!pid) {
+    // An older daemon does not say. The pid file may be stale and its number someone else's by now: only a
+    // process that runs `daemon` is taken for it.
+    try {
+      pid = Number(fs.readFileSync(paths.pid(), 'utf8'));
+    } catch {
+      return;
+    }
+    const cmd = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout || '';
+    if (!/(^|\s)daemon(\s|$)/.test(cmd)) return;
   }
-  // the health check guards against a stale pid file whose number now belongs to someone else
-  if (!(pid > 1) || pid === process.pid || !run(process.execPath, ['-e', HEALTH_PROBE, String(loadConfig().port)])) return;
+  if (!(pid > 1) || pid === process.pid) return;
   try {
     process.kill(pid, 'SIGTERM');
     for (let i = 0; i < 20; i++) {
@@ -571,7 +590,7 @@ export function install(opts: InstallOptions = {}): Step[] {
   if (broken) return [...steps, configStep(broken)];
   saveConfig(loadSavedConfig()); // shrinks an old full dump to the user's own choices
   if (kept.length)
-    steps.push({ target: 'options', ok: true, message: `Left out as chosen before: ${kept.join(', ')}. To add: grug install ${kept.map((k) => `--${k}`).join(' ')}` });
+    steps.push({ target: 'options', ok: true, message: `Left out, as before: ${kept.join(', ')}. To add: grug install ${kept.map((k) => `--${k}`).join(' ')}` });
   if (o.code) steps.push(...installClaudeCode(o.proxy));
   if (o.desktop) steps.push(installDesktop());
   if (o.service) steps.push(installService());
@@ -639,7 +658,7 @@ export function uninstall(purge = false): Step[] {
     const { value, step } = openConfig(desk);
     if (step) steps.push(step);
     else if (value.mcpServers) {
-      for (const k of ['grugbrain', DESKTOP_SERVER, ...LEGACY_KEYS]) delete value.mcpServers[k];
+      for (const k of ['grugbrain', RETIRED_DESKTOP_SERVER, ...LEGACY_KEYS]) delete value.mcpServers[k];
       backupFile(desk);
       writeJsonAtomic(desk, value);
       steps.push({ target: 'claude-desktop', ok: true, message: `Removed from ${desk}` });

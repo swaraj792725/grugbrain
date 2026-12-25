@@ -94,6 +94,16 @@ describe('edit guard and type check fixes', () => {
     expect(typeErrors(cwd, path.join(cwd, 'scripts/s.ts'))).toBeNull(); // in no config: not judged
   }, 120000);
 
+  it('review: a file an ordinary tsconfig leaves out is still checked, with that config', () => {
+    const cwd = proj({
+      'tsconfig.json': '{"compilerOptions":{"strict":true},"include":["src"]}',
+      'src/x.ts': 'export const v = 1;\n',
+      'scripts/s.ts': 'const n: number = "a";\nexport {};\n'
+    });
+    withTs(cwd);
+    expect(typeErrors(cwd, path.join(cwd, 'scripts/s.ts'))?.errors.length).toBe(1);
+  }, 120000);
+
   it('gates-6: ambient declarations of the project are seen', () => {
     const cwd = proj({
       'tsconfig.json': '{"compilerOptions":{"strict":true},"include":["src"]}',

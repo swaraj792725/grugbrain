@@ -203,6 +203,18 @@ function installable(sb: { dir: () => string }) {
   });
 }
 
+/** A stand-in server in its own process (install blocks this one): answers every request with `body`. */
+async function serve(body: string, ...argv: string[]): Promise<{ port: string; pid: number; exited: Promise<unknown>; kill: () => void }> {
+  const child = spawn(
+    process.execPath,
+    ['-e', `const s=require('http').createServer((q,r)=>r.end(${body}));s.listen(0,'127.0.0.1',()=>console.log(s.address().port))`, ...argv],
+    { stdio: ['ignore', 'pipe', 'ignore'] }
+  );
+  const exited = new Promise((resolve) => child.on('exit', (_code, signal) => resolve(signal ?? 'exit')));
+  const port = await new Promise<string>((resolve) => child.stdout!.once('data', (d) => resolve(String(d).trim())));
+  return { port, pid: child.pid!, exited, kill: () => child.kill('SIGKILL') };
+}
+
 const settings = () => JSON.parse(fs.readFileSync(claudeCodeSettingsPath(), 'utf8'));
 const state = () => JSON.parse(fs.readFileSync(path.join(paths.home(), 'install.json'), 'utf8'));
 const desktopServers = () => JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers ?? {};
@@ -311,7 +323,7 @@ describe('hooks and service (hooks-7, install-1)', () => {
     // a stand-in daemon in its own process: installService blocks this one
     const stray = spawn(
       process.execPath,
-      ['-e', "const s=require('http').createServer((q,r)=>r.end(JSON.stringify({name:'grugbrain'})));s.listen(0,'127.0.0.1',()=>console.log(s.address().port))"],
+      ['-e', "const s=require('http').createServer((q,r)=>r.end(JSON.stringify({name:'grugbrain',pid:process.pid})));s.listen(0,'127.0.0.1',()=>console.log(s.address().port))"],
       { stdio: ['ignore', 'pipe', 'ignore'] }
     );
     const exited = new Promise((resolve) => stray.on('exit', (_code, signal) => resolve(signal)));
@@ -328,6 +340,39 @@ describe('hooks and service (hooks-7, install-1)', () => {
       expect(fs.readFileSync(file, 'utf8')).toMatch(process.platform === 'darwin' ? /<string>daemon<\/string><string>--service<\/string>/ : /daemon --service\n/);
     } finally {
       stray.kill('SIGKILL');
+    }
+  }, 120_000);
+
+  it('an older daemon that does not say its pid: only a process running `daemon` is stopped', async () => {
+    const still = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // The pid file names a process that is not a daemon (a stale file whose number was given to someone else).
+    const other = await serve("'x'");
+    const quiet = await serve("JSON.stringify({name:'grugbrain'})");
+    try {
+      setConfigValue('port', quiet.port);
+      put(paths.pid(), String(other.pid));
+      expect(installService().ok).toBe(true);
+      expect(still(other.pid)).toBe(true);
+      expect(still(quiet.pid)).toBe(true);
+    } finally {
+      other.kill();
+      quiet.kill();
+    }
+    const old = await serve("JSON.stringify({name:'grugbrain'})", 'daemon');
+    try {
+      setConfigValue('port', old.port);
+      put(paths.pid(), String(old.pid));
+      expect(installService().ok).toBe(true);
+      expect(await old.exited).toBe('SIGTERM');
+    } finally {
+      old.kill();
     }
   }, 120_000);
 });
@@ -380,6 +425,20 @@ describe('proxy URL after a port change (install-12, x-install-2)', () => {
     expect(base()).toBe('http://127.0.0.1:4800');
   }, 60_000);
 
+  it("an install made before the URL was recorded keeps the user's own local gateway", async () => {
+    const gateway = await serve("'{}'"); // answers, and is not grug
+    try {
+      const url = `http://127.0.0.1:${gateway.port}`;
+      put(claudeCodeSettingsPath(), JSON.stringify({ env: { ANTHROPIC_BASE_URL: url } }));
+      put(path.join(paths.home(), 'install.json'), JSON.stringify({ proxyInstalled: true }));
+      installClaudeCode(true);
+      expect(loadConfig().upstream).toBe(url);
+      expect(base()).toBe('http://127.0.0.1:4747');
+    } finally {
+      gateway.kill();
+    }
+  }, 60_000);
+
   it("still keeps the user's gateway as upstream", () => {
     put(claudeCodeSettingsPath(), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9000' } }));
     installClaudeCode(true);
@@ -412,11 +471,12 @@ describe('chat bridge and server names (plugin-1, hooks-13)', () => {
     expect(bridge()).toBe('');
   });
 
-  it('registers the chat server under its own name and retires the old entry', () => {
-    put(claudeDesktopConfigPath(), JSON.stringify({ mcpServers: { grugbrain: { command: 'old' }, other: { command: 'x' } } }));
+  it('keeps the chat server under the name the app already trusts', () => {
+    put(claudeDesktopConfigPath(), JSON.stringify({ mcpServers: { grugbrain: { command: 'old' }, 'grugbrain-chat': { command: 'dev' }, other: { command: 'x' } } }));
     expect(health().desktopMcp).toBe(true);
     expect(installDesktop().ok).toBe(true);
-    expect(Object.keys(desktopServers()).sort()).toEqual(['grugbrain-chat', 'other']);
+    expect(Object.keys(desktopServers()).sort()).toEqual(['grugbrain', 'other']);
+    expect(desktopServers().grugbrain.env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
     expect(health().desktopMcp).toBe(true);
     uninstall();
     expect(Object.keys(desktopServers())).toEqual(['other']);

@@ -66,7 +66,7 @@ describe('memory-1: the newer wording of a note wins', () => {
 
 describe('memory-6 / hooks-1: what counts as remember', () => {
   const sb = useSandbox();
-  const plain = ['Note that the tests are flaky, rerun them', 'remember when we changed the auth flow? why did it break'];
+  const plain = ['Note that the tests are flaky, rerun them', 'remember when we changed the auth flow? why did it break', 'grug remembers everything I type, why?'];
 
   it('needs the colon or "grug remember"', () => {
     for (const p of plain) {

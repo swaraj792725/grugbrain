@@ -75,33 +75,76 @@ const SQL_CLIENT = /\b(psql|mysql|mariadb|sqlite3|sqlcmd|mongosh?|clickhouse(?:-
 const SQL_DROP = /\b(drop\s+(table|database|schema)|truncate\s+(table\s+)?\w)|\bdelete\s+from\s+\w+\s*(;|$|["'])|dropDatabase\(\)/i;
 
 const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g;
-/** Programs that run a client named later on their line (a container, another host, another shell). */
-const SQL_WRAPPER = /^(docker|docker-compose|podman|kubectl|ssh|bash|sh|zsh|eval|su|heroku|fly|flyctl)$/;
 const SQL_CLIENT_BIN = new RegExp(`^${SQL_CLIENT.source.replace(/\\b/g, '')}$`);
 /** Words before the program that runs: assignments, sudo and friends (with their option values), shell keywords. */
 const PREFIX = /^(\w+=.*|sudo|command|exec|nohup|time|timeout|nice|xargs|env|if|then|else|elif|while|until|do|!|\{|\d+[smhd]?|-.*)$/;
+/**
+ * Programs that treat their arguments as text or file names: a client named on their line is only mentioned
+ * (a commit message, a search pattern, a path). Every other program (a shell, another host, a container, an
+ * interpreter, a build tool) is taken to run what its line names: asking once too often is the cheap mistake.
+ */
+const TEXT_ONLY =
+  /^(?:echo|printf|grep|egrep|fgrep|rg|ag|ack|git|gh|cat|bat|head|tail|less|more|wc|sort|uniq|cut|tr|ls|cd|pwd|mkdir|touch|cp|mv|rm|ln|sed|jq|yq|diff|cmp|tee|basename|dirname|realpath|stat|file|du|df|which|type|whereis|man|code|open|pbcopy|test|\[|true|false|:|export|unset|local|declare|readonly|set|read|sleep|date|curl|wget|tar|zip|unzip|gzip|gunzip|chmod|chown)$/;
+/** ...unless they are told to run something: git rebase --exec, git bisect run, git submodule foreach. */
+const RUNS_ARG = /(?:^|\s)(?:--?exec(?:[=\s]|$)|bisect\s+run\s|foreach\s)/;
 
-/** Is a database client actually run (not just mentioned in a message, a pattern or a path)? */
+/** Bodies of $(...) and `...`: the shell runs them, also inside double quotes. */
+function substitutions(live: string): string[] {
+  const out: string[] = [];
+  for (let i = live.indexOf('$('); i >= 0; i = live.indexOf('$(', i + 2)) {
+    let depth = 1;
+    let j = i + 2;
+    for (; j < live.length && depth; j++) {
+      if (live[j] === '(') depth++;
+      else if (live[j] === ')') depth--;
+    }
+    out.push(live.slice(i + 2, depth ? j : j - 1));
+  }
+  for (const m of live.matchAll(/`([^`]*)`/g)) out.push(m[1]);
+  return out;
+}
+
+/** Is a database client run by this command (not just mentioned in a message, a pattern or a path)? */
 function runsSqlClient(raw: string): boolean {
   const text = raw.replace(/\\\n/g, ' ').replace(HEREDOC, (m) => m.slice(0, m.indexOf('\n'))); // keeps `<<EOF | psql`
+  // Single-quoted text is never run; what $(...) or backticks hold is, wherever they stand.
+  const live = text.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (m) => (m[0] === "'" ? "''" : m));
+  if (substitutions(live).some(runsSqlClient)) return true;
   // Same length as `text`, with quoted text and comments filled in, so separators inside them do not split.
   const mask = text.replace(/\\.|'[^']*'|"(?:[^"\\]|\\.)*"|(?<![^\s;&|(])#[^\n]*/g, (m) => '_'.repeat(m.length));
-  // $(...) and backticks run even inside double quotes (not inside single ones).
-  const live = text.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (m) => (m[0] === "'" ? "''" : m));
-  if (new RegExp('(\\$\\(|`)\\s*' + SQL_CLIENT.source).test(live)) return true;
-  const cuts = [...mask.matchAll(/\n|;|&&|\|\|?|\$\(/g)];
+  const isClient = (w: string) => SQL_CLIENT_BIN.test(w.replace(/^.*\//, ''));
   let from = 0;
-  for (const cut of [...cuts, null]) {
-    const seg = text.slice(from, cut ? cut.index : text.length);
-    const masked = mask.slice(from, cut ? cut.index : text.length);
-    if (cut) from = cut.index! + cut[0].length;
+  let pipeFrom = 0; // where the current pipeline starts
+  let runs = false; // a stage of it runs what its text names
+  for (const cut of [...mask.matchAll(/\n|;|&&|\|\|?|\$\(/g), null]) {
+    const end = cut ? cut.index! : text.length;
+    const seg = text.slice(from, end);
+    const masked = mask.slice(from, end);
     const words = [...masked.matchAll(/[^\s()]+/g)].map((w) => unquote(seg.slice(w.index, w.index! + w[0].length)));
     let i = 0;
     // The word after -u/-g/-n is that option's value, unless it is the client itself (sudo -n psql).
-    const isClient = (w: string) => SQL_CLIENT_BIN.test(w.replace(/^.*\//, ''));
     while (i < words.length && !isClient(words[i]) && (PREFIX.test(words[i]) || /^-[ugn]$/.test(words[i - 1] || ''))) i++;
     const bin = (words[i] || '').replace(/^.*\//, '');
-    if (SQL_CLIENT_BIN.test(bin) || (SQL_WRAPPER.test(bin) && SQL_CLIENT.test(seg))) return true;
+    if (isClient(bin)) return true;
+    if (bin && (!TEXT_ONLY.test(bin) || RUNS_ARG.test(masked))) runs = true;
+    if (!cut || cut[0] !== '|') {
+      // End of a pipeline: `echo "psql -c ..." | bash` runs the client as surely as `bash -c "psql ..."`.
+      if (runs && SQL_CLIENT.test(text.slice(pipeFrom, end))) return true;
+      runs = false;
+      pipeFrom = cut ? cut.index! + cut[0].length : end;
+    }
+    from = cut ? cut.index! + cut[0].length : end;
+  }
+  return false;
+}
+
+/** A heredoc that drops data and is fed to a client by its own command line (psql db <<EOF, cat <<EOF | psql). */
+function sqlHeredoc(raw: string): boolean {
+  for (const m of raw.matchAll(HEREDOC)) {
+    const nl = m[0].indexOf('\n');
+    if (!SQL_DROP.test(m[0].slice(nl + 1))) continue;
+    const lineStart = raw.lastIndexOf('\n', m.index!) + 1;
+    if (runsSqlClient(raw.slice(lineStart, m.index! + nl))) return true;
   }
   return false;
 }
@@ -111,7 +154,9 @@ export function dangerReason(command: string): string | null {
   const raw = String(command || '');
   if (!raw.trim() || raw.length > 20_000) return null;
   // SQL lives inside quotes (psql -c "DROP TABLE x"), so it is checked on the raw text, when a client is really run.
-  if (SQL_DROP.test(raw.replace(HEREDOC, '')) && runsSqlClient(raw)) return 'this drops or wipes database data';
+  // A heredoc is left out of that text (it may be a file or a message), except when its own line feeds it to a client.
+  const said = raw.replace(HEREDOC, (m) => m.slice(0, m.indexOf('\n')));
+  if ((SQL_DROP.test(said) && runsSqlClient(raw)) || sqlHeredoc(raw)) return 'this drops or wipes database data';
   if (/\b(prisma\s+migrate\s+reset|rails\s+db:(drop|reset)|rake\s+db:(drop|reset)|dropdb)\b/.test(raw)) return 'this drops and recreates the database';
   const cmd = commandPart(raw);
   if (/\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(cmd)) return 'this runs a script straight from the internet';

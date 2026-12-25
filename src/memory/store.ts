@@ -332,7 +332,7 @@ function isManualPin(n: MemNode): boolean {
 }
 
 /** "remember: ..." or "grug remember ..." typed as a prompt. A sentence that only starts with the word is a normal prompt. */
-export const REMEMBER_RE = /^\s*(?:grug\s+remember\s*[:,-]?|remember\s*:)\s*(.{8,400})/i;
+export const REMEMBER_RE = /^\s*(?:grug\s+remember\b\s*[:,-]?|remember\s*:)\s*(.{8,400})/i;
 const NOTE_PREFIX_RE = /^\s*note\s*:\s*(.{8,400})/i;
 
 /** The text a prompt asks to have pinned, or null. */

@@ -4340,7 +4340,7 @@ describe('other apps: Antigravity and Codex hooks', () => {
     await runCodexHook('PostToolUse', { ...base, ...patch, tool_response: 'Success' });
     const stop: any = await runCodexHook('Stop', { ...base, stop_hook_active: false, last_assistant_message: 'Fixed. All tests pass now.' });
     expect(stop.decision).toBe('block');
-    expect(stop.reason).toMatch(/nothing ran after your last edit \(big\.js\)/);
+    expect(stop.reason).toMatch(/no successful command or check ran after your last edit \(big\.js\)/);
   });
 
   it('installs into Codex next to the user own config and takes only its own parts out', async () => {

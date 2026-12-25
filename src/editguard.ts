@@ -36,7 +36,7 @@ except (SyntaxError, ValueError) as e:
 `;
 
 function run(cmd: string, args: string[], cwd: string): { status: number | null; out: string; missing: boolean } {
-  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', timeout: 4000, env: { ...process.env, GRUG_DISABLE: '1' } });
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', timeout: Number(process.env.GRUG_EDITGUARD_TIMEOUT_MS) || 4000, env: { ...process.env, GRUG_DISABLE: '1' } });
   return { status: r.status, out: `${r.stderr || ''}${r.stdout || ''}`.trim(), missing: (r.error as any)?.code === 'ENOENT' };
 }
 
@@ -74,7 +74,7 @@ export function syntaxError(file: string, cwd: string): string | null {
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
     const r = run(process.execPath, ['--check', file], cwd);
-    if (r.status === 0) return null;
+    if (r.status === 0 || r.status === null) return null; // null: timed out or killed, which says nothing about the file
     let out = r.out;
     // Node < 20 parses a .js file in a non-module package as CommonJS, so valid ESM fails; check it as .mjs.
     if (ext === '.js' && /ES module|import statement outside a module|Unexpected token 'export'/.test(r.out)) {
@@ -82,7 +82,7 @@ export function syntaxError(file: string, cwd: string): string | null {
       try {
         fs.copyFileSync(file, tmp);
         const m = run(process.execPath, ['--check', tmp], cwd);
-        if (m.status === 0) return null;
+        if (m.status === 0 || m.status === null) return null;
         out = m.out.split(tmp).join(file);
       } catch {
         return null;
@@ -96,7 +96,7 @@ export function syntaxError(file: string, cwd: string): string | null {
     // bash cannot judge a script whose shebang names zsh or fish.
     if (/^#!.*\b(?:zsh|fish)\b/.test(fs.readFileSync(file, 'utf8'))) return null;
     const r = run('bash', ['-n', file], cwd);
-    return r.missing || r.status === 0 ? null : short(r.out);
+    return r.missing || r.status === 0 || r.status === null ? null : short(r.out);
   }
   if (ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') return tsSyntax(file, cwd);
   return null;

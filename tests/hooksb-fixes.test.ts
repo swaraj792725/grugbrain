@@ -52,7 +52,10 @@ describe('small hook helper fixes', () => {
       "git commit -m \"$(cat <<'EOF'\ntruncate names in the psql export\nEOF\n)\"",
       'echo "psql; drop table x"',
       "git commit -m 'truncate names in `psql` export'",
-      'cat notes/psql.md | grep "delete from users;"'
+      'cat notes/psql.md | grep "delete from users;"',
+      'npm test && git commit -m "fix psql drop table x"',
+      'cat > notes.md <<EOF\npsql: we drop table x; later\nEOF',
+      'grep -rn "drop table" docs/mysql | wc -l'
     ]) expect(dangerReason(c), c).toBeNull();
     for (const c of [
       'psql -c "DROP TABLE x"',
@@ -70,7 +73,16 @@ describe('small hook helper fixes', () => {
       "# don't run twice\npsql -c 'drop table x'",
       'for d in a b; do psql -d $d -c "drop table x"; done',
       'timeout 30 mongosh --eval "db.dropDatabase()"',
-      'psql \\\n  -c "drop table x"'
+      'psql \\\n  -c "drop table x"',
+      // Unknown programs are taken to run what they name: a wrapper nobody listed must still ask.
+      'watch -n1 \'psql -c "truncate table t"\'',
+      'find . -name "*.sql" -exec psql -c "drop table x" \\;',
+      'echo "psql -c \'drop table x\'" | bash',
+      'echo "n: $(cd db && psql -c \'drop table x\')"',
+      'git rebase -i HEAD~2 --exec "psql -c \'drop table x\'"',
+      // SQL in a heredoc fed to the client.
+      'psql app <<EOF\nDROP TABLE users;\nEOF',
+      'cat <<EOF | psql app\ndelete from users;\nEOF'
     ]) expect(dangerReason(c), c).toMatch(/database/);
   });
 

@@ -4,7 +4,7 @@
  * reported, so pre-existing breakage never sends Claude off course. Uses the project's own TypeScript and tsconfig,
  * checks just the edited file plus its in-project importers (a signature change shows up at the callers), and stays
  * silent when nothing new broke. A project where one check takes too long, or gets killed by the hook timeout, is
- * skipped for a week, in every session.
+ * skipped for a day, in every session (a busy machine or an interrupted edit must not turn the check off for long).
  */
 
 import * as fs from 'node:fs';
@@ -15,7 +15,7 @@ import { graphIndexFor, projectImports } from './graph.js';
 
 const TS_RE = /\.(ts|tsx|mts|cts)$/i;
 const SLOW_MS = 2500;
-const SLOW_FOR_MS = 7 * 86400000;
+const SLOW_FOR_MS = 86400000;
 const STALE_RUN_MS = 60000; // no hook lives this long: an older marker is a killed run, whatever owns its pid now
 const MAX_IMPORTERS = 6;
 
@@ -122,7 +122,9 @@ function configFor(ts: any, cfgPath: string, abs: string): any {
     const c = parse(ts.resolveProjectReferencePath(ref));
     if (has(c)) return c;
   }
-  return null; // no config includes it: default options would only invent errors
+  // An ordinary config's options still fit a file it leaves out (tests, scripts). A solution-style root has none
+  // of its own: default options would only invent errors.
+  return root && root.fileNames.length ? root : null;
 }
 
 /** In-project files that import this file (code graph cache, or a quick build for a small repo). */
