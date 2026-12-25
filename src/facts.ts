@@ -35,7 +35,7 @@ function textOf(content: any): string {
 /** A "user" turn nobody typed: a compaction summary, a task or CI notice, hook feedback. Its "Don't ..." lines are not the user's rules. */
 export function isSystemEntry(entry: any, text: string): boolean {
   if (entry?.isCompactSummary || entry?.origin?.kind === 'task-notification') return true;
-  return isSynthetic(text) || /^\s*(?:Stop hook feedback|<artifact-)/i.test(text);
+  return isSynthetic(text);
 }
 
 function sentences(text: string): string[] {

@@ -13,6 +13,8 @@ describe('isSynthetic', () => {
       '<local-command-stdout>ok</local-command-stdout>',
       '<command-name>/compact</command-name>',
       '  [SYSTEM NOTIFICATION - NOT USER INPUT]',
+      'Stop hook feedback:\n[no successful command or check ran after your last edit]',
+      '<artifact-comment id="c1">please fix the chart</artifact-comment>',
       '[grugbrain handoff: continuing work',
       'This session is being continued from a previous conversation that ran out of context.'
     ]) expect(isSynthetic(t), t).toBe(true);
@@ -26,6 +28,8 @@ describe('isSynthetic', () => {
       '<div class="x"> is not centered',
       '[ ] add tests for the parser',
       'remember: we deploy with fly',
+      'stop hooks: how do they work?',
+      'Stop hook feedback is noisy, can we turn it off?',
       ''
     ]) expect(isSynthetic(t), t).toBe(false);
     expect(isSynthetic(undefined)).toBe(false);

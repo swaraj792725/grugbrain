@@ -34,6 +34,14 @@ export function toolSearchForced(): boolean {
   }
 }
 
+/**
+ * Tool search is on for certain: forced by managed settings, or switched on in this process's own
+ * environment (a terminal session hands its environment down; the desktop app spawns with `auto`).
+ */
+export function toolSearchOn(): boolean {
+  return toolSearchForced() || /^(?:true|force)$/i.test(process.env.ENABLE_TOOL_SEARCH || '');
+}
+
 /** When tool search was forced on (the managed file's last write), 0 if it is not. */
 export function toolSearchForcedSince(): number {
   try {

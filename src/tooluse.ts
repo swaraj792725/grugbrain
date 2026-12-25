@@ -25,7 +25,7 @@ import * as path from 'node:path';
 
 import { loadConfig, paths, readJson, userHome, writeJsonAtomic } from './config.js';
 import { CACHE_WRITE_1H_MULT, cacheReadMult, priceFor } from './tokens.js';
-import { toolSearchForced } from './toolsearch.js';
+import { toolSearchOn } from './toolsearch.js';
 
 const SCAN_VERSION = 1;
 const DAY = 86400000;
@@ -492,12 +492,10 @@ export function deferPlan(cwd: string, opts: { now?: number; model?: string; sav
     off,
     ...extra
   });
-  // The switches are not in the config type yet: read them loosely until they are wired in.
-  const slim = (cfg.appSlim || {}) as { enabled?: boolean; tools?: 'auto' | boolean; keepTools?: unknown };
-  const mode = slim.tools ?? 'auto';
-  if (!slim.enabled || mode === false) return none('off');
+  const slim = cfg.appSlim;
+  if (!slim?.enabled || !slim.tools) return none('off');
   // Without tool search a deferred tool has no way back in; Claude Code ignores the hook's answer then.
-  if (mode === 'auto' && !opts.force && !toolSearchForced()) return none('no tool search');
+  if (!opts.force && !toolSearchOn()) return none('no tool search');
   const db = loadDb();
   const table = db.tools[cwd];
   if (!table || !Object.keys(table).length) return none('no data');
@@ -515,7 +513,7 @@ export function deferPlan(cwd: string, opts: { now?: number; model?: string; sav
   const ctx = mix(sum(mine, (s) => s.ctx) / Math.max(1, repliesMine), sum(allSegs, (s) => s.ctx) / Math.max(1, repliesAll), DEFAULT_CTX);
   const model = opts.model || newestModel(db, cwd);
 
-  const keep = Array.isArray(slim.keepTools) ? slim.keepTools.filter((k): k is string => typeof k === 'string') : [];
+  const keep = String(slim.keepTools || '').split(',').map((k) => k.trim()).filter(Boolean);
   const before = new Set(db.plans[cwd]?.tools || []);
   const byGroup = new Map<string, string[]>();
   for (const name of Object.keys(table)) {

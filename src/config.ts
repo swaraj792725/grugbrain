@@ -138,6 +138,10 @@ export interface GrugConfig {
    *  `skillOverrides` for plugins it syncs, so the plugin drops those plugins' tools and listing lines itself. */
   appSlim: {
     enabled: boolean;
+    /** Keep tool definitions a project does not call behind tool search: still listed by name, loaded on first use. */
+    tools: boolean;
+    /** Tools, or the start of their names, that always stay loaded. Comma-separated, e.g. "Workflow,mcp__Claude_Browser". */
+    keepTools: string;
   };
   /** Let Claude Code compact on its own at this context size (0 = leave Claude Code's default). grug restores its handoff afterwards. */
   autoCompact: {
@@ -335,7 +339,9 @@ export function defaultConfig(): GrugConfig {
       after: 4
     },
     appSlim: {
-      enabled: true
+      enabled: true,
+      tools: true,
+      keepTools: ''
     },
     autoCompact: {
       windowTokens: 150000,
