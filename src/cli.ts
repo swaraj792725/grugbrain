@@ -175,6 +175,7 @@ async function main() {
           const ts = await import('./toolsearch.js');
           const plugins = !ts.desktopCodePresent() || ts.toolSearchForced(); // same guard as `grug slim --plugins --apply`
           const r = restoreSlim({ plugins });
+          (await import('./appslim.js')).writeAppSlim();
           printSteps([{ target: 'slim', ok: r.ok, message: r.ok ? `put back ${r.skills} skill override(s), ${r.plugins.length} plugin(s) off. ${r.message}` : r.message }]);
           if (sc.missingPlugins.length && !plugins) console.log('   plugins left on: tool search is not forced for the desktop app (see `grug slim --plugins --apply`)');
           sc = checkSlim();
@@ -185,11 +186,17 @@ async function main() {
           if (sc.missingSkills.length) console.log(lost(sc.missingSkills.length, 'skill list slimming lost'));
           else console.log(sc.skills ? `✅ skill list slimmed: ${sc.skills} unused plugin skill(s) listed by name only (grug slim --undo to restore)` : `ℹ️  skill list not slimmed: \`grug slim\` shows which unused plugin skills could be listed by name only`);
           // Off in settings is not proof: the desktop app (2.1.345) still loads plugins synced from claude.ai. Ask the transcripts.
-          const ignored = (await import('./pluginslim.js')).stillLoaded();
+          const described = new Set<string>();
+          const ignored = (await import('./pluginslim.js')).stillLoaded(3, described);
           if (ignored.length)
             console.log(
               `❌ plugins off in settings but still loaded: ${ignored.map((p) => p.name).join(', ')} (seen in ${Math.max(...ignored.map((p) => p.seen))} session(s) of the last 3 days)\n` +
                 `   the app ignores the settings switch for plugins it syncs from your account: turn them off in the Claude app (Settings > plugins) or on claude.ai`
+            );
+          if (described.size)
+            console.log(
+              `❌ ${described.size} skill(s) set to name-only are still listed with their descriptions in the newest chat: the app is not honouring the setting\n` +
+                `   turn their plugins off in the Claude app (Settings > plugins) or on claude.ai`
             );
           if (sc.missingPlugins.length) console.log(lost(sc.missingPlugins.length, `unused plugins back on (${sc.missingPlugins.join(', ')})`));
           else if (!ignored.length) console.log(sc.plugins.length ? `✅ unused plugins off: ${sc.plugins.join(', ')} (grug slim --plugins --undo to restore)` : `ℹ️  no plugins turned off: \`grug slim --plugins\` shows which installed plugins were never used`);
@@ -275,6 +282,29 @@ async function main() {
             console.log(`   → force it on (you run these; needs your password${fs.existsSync(managedSettingsPath()) ? `; ${managedSettingsPath()} exists, so add the env key to it instead of replacing it` : ''}), then quit and reopen the app:`);
             for (const c of forceToolSearchCommands()) console.log(`     ${c}`);
           }
+          const { deferPlan, deferEffect, deferSaved } = await import('./tooluse.js');
+          const slim = loadConfig().appSlim;
+          const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+          const plan = deferPlan();
+          if (!slim.enabled || !slim.tools)
+            console.log(`➖ tool placement off: every tool definition stays in every request (grug config set ${slim.enabled ? 'appSlim.tools' : 'appSlim.enabled'} true)`);
+          else if (plan.off === 'still reading') console.log('ℹ️  tool placement: the tool-use index is still being built, so there is no plan yet');
+          else if (plan.off === 'no data') console.log('ℹ️  tool placement: no tool use seen yet, so there is no plan');
+          else if (plan.off === 'no tool search') console.log('ℹ️  tool placement: waits for tool search (above); without it a deferred tool could not be loaded');
+          else if (!plan.tools.length) console.log('✅ tool placement: no tool worth putting behind tool search');
+          else {
+            console.log(`✅ tool placement: ${plan.tools.length} tool(s) go behind tool search, ~${k(plan.tokens)} tokens per reply`);
+            const e = deferEffect();
+            console.log(
+              e.cut
+                ? `   the newest chat really leaves out ${e.cut} of them (~${k(e.cutTokens)} tokens)`
+                : '   not seen in a chat yet: restart the Claude app once; new chats are expected to take the plan at once, a running chat at its next compaction or after /clear (timing not confirmed live)'
+            );
+          }
+          const saved = deferSaved(Date.now() - 7 * 864e5);
+          if (saved.tokens > 0) console.log(`   tools behind search, last 7 days: ~${k(saved.tokens)} tokens not re-read, ~$${saved.usd.toFixed(2)} (estimate)`);
+          if (fs.existsSync(managedSettingsPath()))
+            console.log('ℹ️  with a managed settings file the app ignores listing filters from user plugins (skills, agents): turn off plugins that are still loaded in the Claude app (Settings > plugins) or on claude.ai');
         }
       }
       console.log(`${ok(h.proxyConfigured)} Claude Code ANTHROPIC_BASE_URL → proxy`);
@@ -482,10 +512,10 @@ async function main() {
     }
 
     case 'app-slim': {
-      let out = '{"plugins":[],"skills":[]}';
+      let out = '{"plugins":[],"skills":[],"tools":[]}';
       try {
-        const { appSlim } = await import('./appslim.js');
-        out = JSON.stringify(appSlim());
+        const { writeAppSlim } = await import('./appslim.js');
+        out = JSON.stringify(writeAppSlim());
       } catch {
         /* nothing hidden */
       }
@@ -580,11 +610,13 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
     case 'slim': {
       // Hide unused plugin skills from the per-reply skill listing (reversible).
       const { applySlim, planSlim, undoSlim } = await import('./slim.js');
+      const { writeAppSlim } = await import('./appslim.js'); // after every change: the app reads the file
       if (flags.has('--plugins')) {
         // Turn off plugins with no use at all (reversible).
         const { applyPlugins, planPlugins, undoPlugins } = await import('./pluginslim.js');
         if (flags.has('--undo')) {
           const r = undoPlugins();
+          writeAppSlim();
           console.log(r.ok ? `✅ turned back on: ${r.restored.join(', ') || 'none'}. ${r.message}` : `❌ ${r.message}`);
           break;
         }
@@ -596,7 +628,10 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
         for (const p of [...plan.plugins].sort((a, b) => b.tokens - a.tokens))
           console.log(`  ${p.key.padEnd(34)}${String(p.uses).padStart(5)} uses  ~${k(p.tokens).padStart(5)} tokens/session  ${label[p.status]}`);
         if (!plan.disable.length) {
-          if (flags.has('--apply') && plan.plugins.some((p) => p.status === 'kept')) applyPlugins(plan); // records the choice
+          if (flags.has('--apply') && plan.plugins.some((p) => p.status === 'kept')) {
+            applyPlugins(plan); // records the choice
+            writeAppSlim();
+          }
           console.log('  nothing to turn off (plugins first seen under 7 days ago wait; --include-new skips the wait).');
           break;
         }
@@ -614,11 +649,13 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
           break;
         }
         const r = applyPlugins(plan);
+        writeAppSlim();
         console.log(r.ok ? `✅ turned off ${plan.disable.map((p) => p.key).join(', ')}. ${r.message}` : `❌ ${r.message}`);
         break;
       }
       if (flags.has('--undo')) {
         const r = undoSlim();
+        writeAppSlim();
         console.log(r.ok ? `✅ ${r.restored} skill(s) listed in full again. ${r.message}` : `❌ ${r.message}`);
         break;
       }
@@ -643,6 +680,7 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
       }
       if (!plan.hide.length && !plan.unhide.length) break;
       const r = applySlim(plan);
+      writeAppSlim();
       console.log(r.ok ? `✅ slimmed ${plan.hide.length}, restored ${plan.unhide.length}. ${r.message}` : `❌ ${r.message}`);
       break;
     }
@@ -763,6 +801,7 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
             writeFileAtomic(file, JSON.stringify({ ...j.value, bridge: loadConfig().bridge.enabled ? bridgeDir() : '' }) + '\n');
           }
         }
+        if (/^appSlim\./.test(pos[2])) (await import('./appslim.js')).writeAppSlim();
         if (/^(autoCompact|routing)\./.test(pos[2])) {
           const { applyTuningNow } = await import('./install.js');
           printSteps([applyTuningNow()]);

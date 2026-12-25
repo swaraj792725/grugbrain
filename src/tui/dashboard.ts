@@ -195,7 +195,7 @@ function hero(st: State, width: number): string[] {
   ];
   if (sv.costUsd > 0) left.push(dim(`Already subtracted: ${money(sv.costUsd)} that grug's own notes cost.`));
   if (sv.estimatedUsd > 0.0001) left.push(dim(`How sure: ${pctText(sv.measuredPct * 100)} is text really cut out; the rest is worked out from your chat sizes and cache (estimates).`));
-  const parts = [...sv.parts].sort((a, b) => b.usd - a.usd).filter((p) => p.usd > 0);
+  const parts = [...sv.parts].sort((a, b) => b.usd - a.usd).filter((p) => p.usd > 0 && !p.ofWhich);
   const sweep = st.frame === undefined ? -1 : (st.frame % 48) / 48;
   const slices = parts.map((p, i) => ({ value: p.usd, color: PALETTE[i % PALETTE.length] }));
   const ring = donut(slices, 22, 11, sweep);
@@ -205,6 +205,7 @@ function hero(st: State, width: number): string[] {
   const legend = parts.slice(0, 8).map((p, i) => `${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, labelW)}${pad(Math.round((p.usd / totalUsd) * 100) + '%', 5, true)} ${dim(pad(money(p.usd), 8, true))}${dim(mark(p))}`);
   if (!parts.length) legend.push(dim('nothing saved yet: use Claude Code and this fills in'));
   else legend.push('', dim('  ~ worked out from chat sizes   ≈ estimate'));
+  for (const p of sv.parts) if (p.ofWhich && p.usd > 0) legend.push(dim(`  of which ${p.label}: ${money(p.usd)} (inside the smaller chat)`));
   const key = [bold('WHERE IT CAME FROM'), '', ...legend];
   const beside = sideBySide(ring, key, 2);
   // Too narrow for both: the legend goes under the donut, so no figure is cut off.
@@ -249,7 +250,7 @@ function plainWords(d: Data): string[] {
   L.push(week.cacheHitRate >= 0.9
     ? `  ${green('•')} Claude's cache is working: ${Math.round(week.cacheHitRate * 100)}% of the re-reading is billed at a big discount.`
     : `  ${yellow('•')} The cache is only ${Math.round(week.cacheHitRate * 100)}% effective, so re-reading costs more. See the Advice tab.`);
-  const top = [...savings.parts].sort((a, b) => b.usd - a.usd)[0];
+  const top = savings.parts.filter((p) => !p.ofWhich).sort((a, b) => b.usd - a.usd)[0];
   if (top && top.usd > 0) L.push(`  ${green('•')} Grug's biggest help this week: ${bold(top.label.toLowerCase())}.`);
   return L;
 }
@@ -317,7 +318,7 @@ function savingsView(st: State, width: number): string[] {
   L.push(...wrap(bold('WHERE THE SAVINGS COME FROM') + dim('  last 7 days, overall estimate; ~ = worked out from chat sizes, ≈ = cache estimate'), width));
   const labelW = Math.max(...parts.map((p) => p.label.length), 27) + 1;
   const barW = Math.max(8, Math.min(24, width - labelW - 20));
-  parts.forEach((p, i) => L.push(`  ${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, labelW)}${colorBar(p.usd / maxUsd, barW, PALETTE[i % PALETTE.length])} ${pad(money(p.usd), 9, true)} ${dim(p.count ? p.count + '×' : '')}`));
+  parts.forEach((p, i) => L.push(`  ${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, labelW)}${colorBar(p.usd / maxUsd, barW, PALETTE[i % PALETTE.length])} ${pad(money(p.usd), 9, true)} ${dim(p.count ? p.count + '×' : '')}${p.ofWhich ? dim(' not added') : ''}`));
   if (!parts.length) L.push(dim('  nothing yet'));
   L.push(...wrap(dim(`  net ${money(sv.netUsd)} = ${money(sv.savedUsd)} saved − ${money(sv.costUsd)} grug's own additions (briefs, recalls, code hints)`), width));
   L.push('');

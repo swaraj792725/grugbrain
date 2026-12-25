@@ -13,6 +13,9 @@ import { writeGraphHtml } from './graphhtml.js';
 import { consolidate, ingestPending, loadMemory, MemoryDB, saveMemory } from './store.js';
 import { exportVault } from './vault.js';
 import { throwaway } from '../throwaway.js';
+import { writeAppSlim } from '../appslim.js';
+import { updateToolUse } from '../tooluse.js';
+import { desktopCodePresent } from '../toolsearch.js';
 
 // A maintain run on a big history takes a minute or more. Breaking the lock on age alone (it was 60 s) let a second run
 // start next to a live one; both slowed down, more broke in, and ~40 piled up for hours, each saving over the others
@@ -39,6 +42,35 @@ function prune(force?: boolean): void {
     pruneAll();
   } catch {
     /* best-effort */
+  }
+}
+
+const toolsFile = () => path.join(paths.home(), 'maintain-tools');
+const TOOLS_EVERY_MS = 60 * 60 * 1000;
+const TOOLS_BUDGET_MS = 3000;
+
+/**
+ * Bring the tool-use index up to date and rewrite app-slim.json. Outside the memory lock: it has its own file.
+ * Hourly once the index is complete ('done' in the stamp), every run while there is more to read.
+ */
+export function toolUpkeep(force?: boolean): void {
+  try {
+    const slim = loadConfig().appSlim;
+    if (!slim?.enabled || !slim.tools || !desktopCodePresent()) return;
+    if (!force) {
+      try {
+        if (fs.readFileSync(toolsFile(), 'utf8') === 'done' && Date.now() - fs.statSync(toolsFile()).mtimeMs < TOOLS_EVERY_MS) return;
+      } catch {
+        /* never ran */
+      }
+    }
+    const start = Date.now();
+    let more = true;
+    while (more && Date.now() - start < TOOLS_BUDGET_MS) more = updateToolUse().more;
+    fs.writeFileSync(toolsFile(), more ? 'more' : 'done');
+    writeAppSlim();
+  } catch {
+    /* never fails maintain */
   }
 }
 
@@ -125,7 +157,7 @@ export interface MaintainResult {
 
 export function maintain(opts: { quietMs?: number; force?: boolean } = {}): MaintainResult | null {
   const cfg = loadConfig();
-  return withMemoryLock(() => {
+  const result = withMemoryLock((): MaintainResult => {
     const db: MemoryDB = loadMemory();
     const skipCwd = (cwd: string) => throwaway(cfg, cwd);
     const sig = () => Object.entries(db.ingested || {}).reduce((a, [k, v]) => a + k.length + v, 0);
@@ -174,4 +206,7 @@ export function maintain(opts: { quietMs?: number; force?: boolean } = {}): Main
     stamp(fullFile());
     return { ingested, ...rep, vaultDir, graph: paths.graphHtml() };
   });
+  // null = another run holds the lock, and it does this too
+  if (result) toolUpkeep(opts.force);
+  return result;
 }

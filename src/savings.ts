@@ -2,6 +2,7 @@
  * One headline number: what grug saved overall, as a share of what you would have spent.
  * saved = tokens grug kept out of context (valued once at the input price of the model you use most)
  *       + the smaller chat from auto-compaction (tokens not re-read on later replies, at cache-read price)
+ *       + tool definitions kept behind tool search (not added when the smaller-chat part may already hold them)
  *       + prompt-cache savings on requests where grug added the cache
  *       - what grug's own additions cost (memory briefs, recalls, code hints, avoidable cache misses).
  * The smaller-chat part is net of the compactions that made the chat smaller (summary call + cache re-write).
@@ -17,6 +18,7 @@
 import { compactFigures } from './floor.js';
 import { summarize, Summary } from './stats.js';
 import { priceFor } from './tokens.js';
+import { deferSaved } from './tooluse.js';
 
 export interface SavingPart {
   key: string;
@@ -27,6 +29,8 @@ export interface SavingPart {
   /** How sure: measured (really removed), derived (from real context drops), estimate (modeled). */
   tier: 'measured' | 'derived' | 'estimate';
   measured: boolean;
+  /** A detail of another part (the smaller chat): shown, never added to a total. */
+  ofWhich?: boolean;
 }
 
 export interface Savings {
@@ -71,7 +75,8 @@ function topModel(s: Summary): string {
 export function computeSavings(
   sinceMs = 0,
   s: Summary = summarize(sinceMs),
-  compactUnits: number = compactFigures()?.compactUnits ?? 0
+  compactUnits: number = compactFigures()?.compactUnits ?? 0,
+  tools: { replies: number; tokens: number; usd: number } = deferSaved(sinceMs)
 ): Savings {
   const price = priceFor(topModel(s)).input / 1e6;
   const parts: SavingPart[] = [];
@@ -83,10 +88,14 @@ export function computeSavings(
     parts.push({ key: g.key, label: g.label, tokens: UNPRICED.has(g.key) ? 0 : tokens, usd, count, tier: 'measured', measured: true });
   }
   parts.push({ key: 'context', label: 'Smaller chat (auto-compaction)', tokens: s.ctxCutTokens, usd: Math.max(0, s.ctxCutUsd - compactUnits * s.compactionInputUsd), count: 0, tier: 'derived', measured: false });
+  // The smaller-chat credit is `usual chat size - actual size` once enough was compacted away, so a smaller tool
+  // block already raises it token for token there. Adding both would count it twice.
+  if (tools.tokens > 0)
+    parts.push({ key: 'tools', label: 'tools behind search', tokens: tools.tokens, usd: Math.max(0, tools.usd), count: tools.replies, tier: 'derived', measured: false, ...(s.ctxCutTokens > 0 ? { ofWhich: true } : {}) });
   parts.push({ key: 'cache', label: 'Better prompt caching', tokens: 0, usd: s.grugCacheSavedUsd, count: 0, tier: 'estimate', measured: false });
   const spentTokens = Object.values(s.savedByKind).reduce((n, v) => n + (v < 0 ? -v : 0), 0);
   const costUsd = spentTokens * price;
-  const savedUsd = parts.reduce((n, p) => n + p.usd, 0);
+  const savedUsd = parts.reduce((n, p) => n + (p.ofWhich ? 0 : p.usd), 0);
   const measuredUsd = parts.filter((p) => p.measured).reduce((n, p) => n + p.usd, 0);
   const netUsd = Math.max(0, savedUsd - costUsd);
   const measuredNetUsd = Math.max(0, measuredUsd - costUsd);

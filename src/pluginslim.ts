@@ -10,7 +10,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { backupFile, paths, readJson, userHome, writeJsonAtomic } from './config.js';
-import { linesWith, loadSlimState, saveSlimState, settingsFile, transcripts, tsOf } from './slim.js';
+import { SLIM_MODE, linesWith, loadSlimState, saveSlimState, settingsFile, transcripts, tsOf } from './slim.js';
 
 export interface InstalledPlugin {
   /** The enabledPlugins key, `name@marketplace` (`name@synced` for plugins synced from claude.ai). */
@@ -280,6 +280,12 @@ export function stripPluginSlim(settings: any): number {
  * moment the plugin could still have been on. No such backup: off for as long as grug has known (0). Keyed by plugin name.
  */
 export function offSince(keys: string[], dir = paths.backups()): Record<string, number> {
+  const at = lastOn(keys, (s, key) => s?.enabledPlugins?.[key] !== false, dir);
+  return Object.fromEntries(Object.entries(at).map(([key, t]) => [key.replace(/@[^@]*$/, ''), t]));
+}
+
+/** For each key, the time of the newest settings backup where `on` still held. */
+function lastOn(keys: string[], on: (settings: any, key: string) => boolean, dir = paths.backups()): Record<string, number> {
   const out: Record<string, number> = {};
   let files: { at: number; file: string }[] = [];
   try {
@@ -299,10 +305,9 @@ export function offSince(keys: string[], dir = paths.backups()): Record<string, 
     if (!left.size) break;
     const r = readJson<any>(b.file);
     if (!r.ok) continue;
-    const ep = r.value?.enabledPlugins || {};
     for (const key of [...left])
-      if (ep[key] !== false) {
-        out[key.replace(/@[^@]*$/, '')] = b.at;
+      if (on(r.value, key)) {
+        out[key] = b.at;
         left.delete(key);
       }
   }
@@ -314,12 +319,20 @@ export function offSince(keys: string[], dir = paths.backups()): Record<string, 
  * `enabledPlugins: false` for plugins synced from claude.ai (seen 2026-12-14: all 8 off in settings, their skills and
  * MCP servers still in every session), so the only proof is the transcript: a session started after the setting
  * changed that still lists the plugin's skills, agents or MCP servers.
+ *
+ * `described` (filled when given) gets the skills grug set to name-only that the newest chat still lists with a
+ * description: the same proof for `skillOverrides`, from the same read of the same transcripts.
  */
-export function stillLoaded(days = 3): { key: string; name: string; seen: number }[] {
+export function stillLoaded(days = 3, described?: Set<string>): { key: string; name: string; seen: number }[] {
   const settings = readJson<any>(settingsFile());
   const enabled: Record<string, unknown> = settings.ok && settings.value?.enabledPlugins && typeof settings.value.enabledPlugins === 'object' ? settings.value.enabledPlugins : {};
   const off = installedPlugins().filter((p) => enabled[p.key] === false);
-  if (!off.length) return [];
+  const over: Record<string, unknown> = (settings.ok && settings.value?.skillOverrides) || {};
+  const short = described ? loadSlimState().hidden.filter((n) => over[n] === SLIM_MODE) : [];
+  if (!off.length && !short.length) return [];
+  const shortSince = lastOn(short, (s, n) => s?.skillOverrides?.[n] !== SLIM_MODE);
+  let newest = 0;
+  let inNewest: string[] = [];
   // Sessions from before a plugin was switched off prove nothing. settings.json's own mtime is no clock for that:
   // grug update (and the app) rewrite the file, which hid every earlier session (found 2026-12-14 right after updating).
   const since = offSince(off.map((p) => p.key));
@@ -333,6 +346,8 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
       continue;
     }
     const hit = new Set<string>();
+    let listedAt = 0;
+    const full: string[] = [];
     for (const line of linesWith(text, '"attachment"')) {
       if (!/"(skill_listing|deferred_tools_delta|agent_listing_delta|mcp_instructions_delta)"/.test(line)) continue;
       let e: any;
@@ -343,6 +358,12 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
       }
       const ts = tsOf(e) || 0;
       const a = e.attachment || {};
+      // a subagent's listing is not the chat's
+      if (short.length && a.type === 'skill_listing' && !/[\\/]subagents[\\/]/.test(f)) {
+        listedAt = Math.max(listedAt, ts);
+        const lines = String(a.content || '').split('\n');
+        full.push(...short.filter((n) => ts >= (shortSince[n] || 0) && lines.some((l) => l.startsWith(`- ${n}: `))));
+      }
       const items = [
         ...(Array.isArray(a.names) ? a.names : []),
         ...(a.type === 'deferred_tools_delta' && Array.isArray(a.addedLines) ? a.addedLines : []),
@@ -357,6 +378,8 @@ export function stillLoaded(days = 3): { key: string; name: string; seen: number
       }
     }
     for (const p of hit) seen[p] = (seen[p] || 0) + 1;
+    if (listedAt > newest) [newest, inNewest] = [listedAt, full];
   }
+  for (const n of inNewest) described?.add(n);
   return off.filter((p) => seen[p.name]).map((p) => ({ key: p.key, name: p.name, seen: seen[p.name] }));
 }

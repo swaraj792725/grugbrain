@@ -15,6 +15,7 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { backupFile, userHome, grugHome, ensureDir, configError, defaultConfig, loadConfig, loadSavedConfig, paths, readJson, saveConfig, writeFileAtomic, writeJsonAtomic } from './config.js';
 import { recordActivity } from './stats.js';
+import { writeAppSlim } from './appslim.js';
 import { stripSlimOverrides } from './slim.js';
 import { stripPluginSlim } from './pluginslim.js';
 import { effectiveWindow, updateFloor } from './floor.js';
@@ -118,9 +119,14 @@ export function copyPlugin(builtDir: string): boolean {
   const to = pluginDir();
   fs.rmSync(to, { recursive: true, force: true });
   fs.cpSync(from, to, { recursive: true });
-  fs.writeFileSync(path.join(to, 'grug.json'), JSON.stringify({ argv: [process.execPath, installedCli(), 'app-status'], bridge: loadConfig().bridge.enabled ? bridgeDir() : '' }) + '\n');
+  fs.writeFileSync(path.join(to, 'grug.json'), JSON.stringify({ argv: [process.execPath, installedCli(), 'app-status'], bridge: loadConfig().bridge.enabled ? bridgeDir() : '', home: grugHome() }) + '\n');
   // grug asleep in his cave: the band draws it the moment a session opens, before the first status arrives
   fs.writeFileSync(path.join(to, 'stage-sleep.svg'), grugStage('sleep'));
+  try {
+    writeAppSlim(); // <home>/app-slim.json: the plugin reads it before it spawns the cli
+  } catch {
+    /* the plugin asks the cli */
+  }
   return true;
 }
 
