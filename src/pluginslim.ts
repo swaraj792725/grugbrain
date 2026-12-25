@@ -318,13 +318,17 @@ function lastOn(keys: string[], on: (settings: any, key: string) => boolean, dir
 
 const HEAD_STEPS = [256 * 1024, 2 * 1024 * 1024];
 const TAIL_BYTES = 2 * 1024 * 1024;
+/** How far back from its end one of the newest chats is read at most. */
+const DEEP_BYTES = 64 * 1024 * 1024;
+const LISTINGS = ['skill_listing', 'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta'];
 
 /**
- * A transcript in whole-line pieces: its start in two steps (where the first listings are), then its end
- * (listings re-added after a compaction). Days of transcripts run to gigabytes (3.2 GB in 3 days, 453 MB in one
- * file): the middle of a long one is not read, and the caller stops as soon as it knows enough.
+ * A transcript in whole-line pieces: its start in two steps (where the first listings are), then from its end
+ * backwards (listings re-added after a compaction), at most `back` bytes of it. Days of transcripts run to
+ * gigabytes (3.2 GB in 3 days, 453 MB in one file), so the caller stops as soon as it knows enough.
+ * `at` is the piece's place in the file; `tail` marks the pieces read from the end.
  */
-function* headAndTail(file: string): Generator<string> {
+function* headAndTail(file: string, back: number): Generator<{ text: string; at: number; tail: boolean }> {
   let fd: number;
   try {
     fd = fs.openSync(file, 'r');
@@ -344,17 +348,39 @@ function* headAndTail(file: string): Generator<string> {
       const b = read(pos, to);
       const end = to < size ? b.lastIndexOf(10) + 1 : b.length;
       if (!end) continue; // one line longer than this step
-      yield b.toString('utf8', 0, end);
+      yield { text: b.toString('utf8', 0, end), at: pos, tail: false };
       pos += end;
     }
-    if (pos >= size) return;
-    const from = Math.max(pos, size - TAIL_BYTES);
-    const b = read(from, size);
-    yield b.toString('utf8', from > pos ? b.indexOf(10) + 1 : 0); // a jump lands mid-line
+    const floor = Math.max(pos, size - back);
+    let to = size;
+    let step = TAIL_BYTES;
+    while (to > floor) {
+      const from = Math.max(floor, to - step);
+      const b = read(from, to);
+      const start = from > pos ? b.indexOf(10) + 1 : 0; // a jump lands mid-line
+      if (from > pos && (!start || start >= b.length)) {
+        if (from === floor) return;
+        step *= 2; // one line longer than this step
+        continue;
+      }
+      yield { text: b.toString('utf8', start), at: from + start, tail: true };
+      to = from + start;
+      step = TAIL_BYTES;
+    }
   } catch {
     /* gone or unreadable */
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/** When the first entry of a piece of transcript was written (0 = it does not say). */
+function startedAt(text: string): number {
+  const end = text.indexOf('\n');
+  try {
+    return tsOf(JSON.parse(end < 0 ? text : text.slice(0, end)));
+  } catch {
+    return 0;
   }
 }
 
@@ -383,30 +409,32 @@ export function stillLoaded(days = 3, described?: Set<string>): { key: string; n
   const names = off.map((p) => p.name);
   const seen: Record<string, number> = {};
   const all = transcripts(days);
-  // The skills answer needs only the newest chats, read to their end. Every other file stops as soon as its plugins
-  // are settled: reading 3 days of transcripts whole cost 20 s of CPU.
+  // Only the newest chats are read back to their newest listings. Every other file stops as soon as its plugins
+  // are settled, or after its start and end: reading 3 days of transcripts whole cost 20 s of CPU.
   const newestMain = new Set(
-    short.length
-      ? all
-          .filter((f) => !/[\\/]subagents[\\/]/.test(f)) // a subagent's listing is not the chat's
-          .map((f) => {
-            try {
-              return { f, m: fs.statSync(f).mtimeMs };
-            } catch {
-              return { f, m: 0 };
-            }
-          })
-          .sort((x, y) => y.m - x.m)
-          .slice(0, 3)
-          .map((x) => x.f)
-      : []
+    all
+      .filter((f) => !/[\\/]subagents[\\/]/.test(f)) // a subagent's listing is not the chat's
+      .map((f) => {
+        try {
+          return { f, m: fs.statSync(f).mtimeMs };
+        } catch {
+          return { f, m: 0 };
+        }
+      })
+      .sort((x, y) => y.m - x.m)
+      .slice(0, 3)
+      .map((x) => x.f)
   );
+  const needed = off.length ? LISTINGS : ['skill_listing'];
   for (const f of all) {
     const hit = new Set<string>();
-    const skills = newestMain.has(f);
+    const deep = newestMain.has(f);
+    const skills = deep && short.length > 0;
     let listedAt = 0;
-    let full: string[] = [];
-    for (const text of headAndTail(f)) {
+    const listings: { at: number; ts: number; delta: boolean; lines: string[] }[] = [];
+    const newestFound = new Set<string>(); // kinds met on the way back from the end
+    for (const { text, at, tail } of headAndTail(f, deep ? DEEP_BYTES : TAIL_BYTES)) {
+      let n = 0;
       for (const line of linesWith(text, '"attachment"')) {
         if (!/"(skill_listing|deferred_tools_delta|agent_listing_delta|mcp_instructions_delta)"/.test(line)) continue;
         let e: any;
@@ -417,11 +445,11 @@ export function stillLoaded(days = 3, described?: Set<string>): { key: string; n
         }
         const ts = tsOf(e) || 0;
         const a = e.attachment || {};
-        // The chat's newest listing is the one that counts: an older one may be from before the app restarted.
-        if (skills && a.type === 'skill_listing' && ts >= listedAt) {
-          listedAt = ts;
-          const lines = String(a.content || '').split('\n');
-          full = short.filter((n) => ts >= (shortSince[n] || 0) && lines.some((l) => l.startsWith(`- ${n}: `)));
+        const delta = a.type === 'skill_listing' && a.isInitial === false;
+        if (tail && !delta) newestFound.add(a.type);
+        if (skills && a.type === 'skill_listing') {
+          if (!delta) listedAt = Math.max(listedAt, ts); // only a full listing can make this chat the answer
+          listings.push({ at: at + n++, ts, delta, lines: String(a.content || '').split('\n') });
         }
         const items = [
           ...(Array.isArray(a.names) ? a.names : []),
@@ -436,10 +464,27 @@ export function stillLoaded(days = 3, described?: Set<string>): { key: string; n
           if (p && ts >= (since[p] || 0)) hit.add(p);
         }
       }
-      if (!skills && hit.size === off.length) break; // every one found: the rest adds nothing
+      const allHit = hit.size === off.length;
+      if (!skills && allHit) break; // every one found: the rest adds nothing
+      if (!deep || !tail) continue;
+      if ((!skills || newestFound.has('skill_listing')) && (allHit || needed.every((k) => newestFound.has(k)))) break;
+      // nothing written before the switches counts
+      const cut = Math.min(...names.filter((p) => !hit.has(p)).map((p) => since[p] || 0), ...(skills ? short.map((s) => shortSince[s] || 0) : []));
+      const from = startedAt(text);
+      if (from && from < cut) break;
+    }
+    // The chat's newest full listing is the one that counts (an older one may be from before the app restarted);
+    // a later delta holds only what was added since.
+    const full = new Set<string>();
+    for (const l of listings.sort((x, y) => x.at - y.at)) {
+      if (!l.delta) full.clear();
+      for (const s of short) {
+        if (l.ts >= (shortSince[s] || 0) && l.lines.some((x) => x.startsWith(`- ${s}: `))) full.add(s);
+        else if (l.lines.includes(`- ${s}`)) full.delete(s);
+      }
     }
     for (const p of hit) seen[p] = (seen[p] || 0) + 1;
-    if (listedAt > newest) [newest, inNewest] = [listedAt, full];
+    if (listedAt > newest) [newest, inNewest] = [listedAt, [...full]];
   }
   for (const n of inNewest) described?.add(n);
   return off.filter((p) => seen[p.name]).map((p) => ({ key: p.key, name: p.name, seen: seen[p.name] }));

@@ -52,12 +52,22 @@ const TOOLS_BUILD_MS = 25000;
 
 /**
  * Bring the tool-use index up to date and rewrite app-slim.json. Outside the memory lock: it has its own file.
- * Hourly once the index is complete ('done' in the stamp), every run while there is more to read.
+ * The index is read hourly once it is complete ('done' in the stamp), every run while there is more to read.
+ * The file is rewritten on every run: settings can change without a grug command, and the app trusts the file.
  */
 export function toolUpkeep(force?: boolean): void {
   try {
     const slim = loadConfig().appSlim;
-    if (!slim?.enabled || !slim.tools || !desktopCodePresent()) return;
+    if (!slim?.enabled) return;
+    if (slim.tools && desktopCodePresent()) indexToolUse(force);
+    writeAppSlim();
+  } catch {
+    /* never fails maintain */
+  }
+}
+
+function indexToolUse(force?: boolean): void {
+  try {
     if (!force) {
       try {
         if (fs.readFileSync(toolsFile(), 'utf8') === 'done' && Date.now() - fs.statSync(toolsFile()).mtimeMs < TOOLS_EVERY_MS) return;
@@ -77,9 +87,8 @@ export function toolUpkeep(force?: boolean): void {
     let more = true;
     while (more && Date.now() - start < (building ? TOOLS_BUILD_MS : TOOLS_BUDGET_MS)) more = updateToolUse().more;
     fs.writeFileSync(toolsFile(), more ? 'more' : 'done');
-    writeAppSlim();
   } catch {
-    /* never fails maintain */
+    /* the file is still rewritten from the index as it is */
   }
 }
 

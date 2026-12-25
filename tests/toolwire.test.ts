@@ -85,19 +85,23 @@ describe('tool plan wiring', () => {
     expect(json(appSlimFile()).tools).toEqual([]);
   });
 
-  it('maintain indexes tool use and writes the file, at most hourly once complete', () => {
+  it('maintain writes the file on every run and indexes tool use at most hourly once complete', () => {
     history();
     maintain();
-    expect(fs.existsSync(appSlimFile())).toBe(false); // no desktop app
+    expect(json(appSlimFile()).tools).toEqual([]); // no desktop app: nothing indexed
     app();
     force();
     maintain();
     expect(json(appSlimFile()).tools).toEqual(['mcp__big__a', 'mcp__big__b']);
+    const stamp = path.join(path.dirname(appSlimFile()), 'maintain-tools');
+    const read = new Date(Date.now() - 60_000);
+    fs.utimesSync(stamp, read, read);
     fs.rmSync(appSlimFile());
     maintain();
-    expect(fs.existsSync(appSlimFile())).toBe(false);
+    expect(fs.existsSync(appSlimFile())).toBe(true); // rewritten from the index as it is
+    expect(fs.statSync(stamp).mtimeMs).toBeLessThan(Date.now() - 30_000); // index not read again
     maintain({ force: true });
-    expect(fs.existsSync(appSlimFile())).toBe(true);
+    expect(fs.statSync(stamp).mtimeMs).toBeGreaterThan(Date.now() - 30_000);
   });
 
   it('doctor reports the plan, what is missing, and why there is none', () => {
