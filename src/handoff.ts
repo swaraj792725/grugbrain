@@ -11,11 +11,11 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { paths, readJson, writeJsonAtomic } from './config.js';
-import { projectKey, readBuffer, similarity } from './memory/store.js';
+import { projectKey, readBuffer, similarity, type BufferEvent } from './memory/store.js';
 import { isTrivialPrompt } from './relevance.js';
 import { estimateTokens, priceFor, cacheReadMult, contextTokensOf, normalizeUsage, CACHE_WRITE_MULT, CACHE_WRITE_1H_MULT } from './tokens.js';
 import { parseEntry } from './privacy.js';
-import { isSynthetic } from './synthetic.js';
+import { isSynthetic, typedText } from './synthetic.js';
 import { contentTokens } from './ctxbreak.js';
 
 export interface Handoff {
@@ -492,7 +492,8 @@ export function meaningfulCommands(cmds: string[], max = 5): string[] {
       .replace(/^\s*cd\s+[^&;]+&&\s*/, '')
       .split(/\s*(?:&&|;)\s*/)
       .map((x) => x.trim())
-      .filter((x) => x && !READ_ONLY.test(x));
+      // a bare `S=/some/path` or `export X=1` sets things up; it does nothing by itself
+      .filter((x) => x && !READ_ONLY.test(x) && !/^(?:export\s+)?[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)$/.test(x));
     if (!segs.length) continue;
     const line = oneLine(segs.join(' && ').replace(/\s*\d?>&\d/g, '').replace(/\s*\|\s*(?:tail|head|grep|egrep|tee|cat|wc)\b.*$/, ''), 90);
     const at = out.indexOf(line);
@@ -522,6 +523,8 @@ export function quotedOnly(sentence: string, trigger: RegExp): boolean {
 
 const CORRECTION = /^(?:no[,.!]?\s|nope|wrong|that'?s not|not like that|don'?t|do not|stop|never|always|instead|actually|i said|i meant|from now on|please don'?t)/i;
 const SUBSTANTIVE = 25;
+/** A request this long describes a job; a shorter one may be an order given inside one. */
+const LARGER = 80;
 
 interface Block {
   pri: number;
@@ -529,11 +532,44 @@ interface Block {
   lines: string[];
 }
 
+/**
+ * Every message the user typed, oldest first, from both records. Neither is complete alone: the prompt hook does not
+ * run for a message sent while a usage limit holds, and the transcript tail does not reach back far or hold a message
+ * the app queued inside another turn. Older buffers hold system turns as prompts, and typed text behind the app's
+ * own note: the typed part counts, a system turn never does.
+ */
+function allPrompts(buf: BufferEvent[], es: any[]): Array<{ ts: number; text: string }> {
+  const out: Array<{ ts: number; text: string }> = [];
+  for (const e of buf) {
+    if (e.t !== 'prompt') continue;
+    const text = typedText(e.text);
+    if (text && !isSynthetic(text)) out.push({ ts: e.ts, text });
+  }
+  const key = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 60);
+  const have = new Map<string, number[]>();
+  for (const p of out) have.set(key(p.text), [...(have.get(key(p.text)) || []), p.ts]);
+  let added = false;
+  for (const e of es) {
+    if (e?.type !== 'user' || e.isMeta || e.isSidechain || e.isCompactSummary) continue;
+    const c = e.message?.content;
+    if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) continue;
+    const text = typedText(c).slice(0, 2000);
+    if (!text || isSynthetic(text)) continue;
+    const ts = Date.parse(e.timestamp) || 0;
+    // the same message from the hook: stamped within minutes of the transcript line
+    if ((have.get(key(text)) || []).some((x) => Math.abs(x - ts) < 10 * 60000)) continue;
+    out.push({ ts, text });
+    added = true;
+  }
+  if (added) out.sort((a, b) => a.ts - b.ts);
+  // A message sent again after an edit: the later wording is the one that counts.
+  return out.filter((p, i) => !out.slice(i + 1).some((q) => q.ts - p.ts < 30 * 60000 && key(q.text) === key(p.text)));
+}
+
 export function buildHandoff(sessionId: string, transcriptPath: string | undefined, cwd: string, maxTokens = 1200, withGit = true): Handoff | null {
   const buf = readBuffer(sessionId);
-  // Buffers written before system turns were told apart hold them as prompts: never a goal or a request.
-  const prompts = (buf.filter((e) => e.t === 'prompt') as Array<{ t: 'prompt'; ts: number; text: string }>).filter((p) => !isSynthetic(p.text));
   const es = transcriptEntries(transcriptPath);
+  const prompts = allPrompts(buf, es);
   const timed = es
     .filter((e) => e?.type === 'assistant' && !e.isSidechain)
     .map((e) => ({ ts: Date.parse(e.timestamp) || 0, text: assistantText(e) }))
@@ -598,6 +634,9 @@ export function buildHandoff(sessionId: string, transcriptPath: string | undefin
   const blocks: Block[] = [];
   const block = (pri: number, order: number, lines: string[]) => lines.length && blocks.push({ pri, order, lines });
   if (current) block(1, 1, [`Goal: ${squeeze(current.text, 360)}`]);
+  // A short order ("push what is done") often comes in the middle of a bigger job: name that job too.
+  const larger = current && current.text.trim().length < LARGER ? substantive.filter((p) => p.ts < current.ts && p.text.trim().length >= LARGER).pop() : undefined;
+  if (larger) block(1, 1.5, [`The larger request before it: ${squeeze(larger.text, 300)}`]);
   // A short follow-up ("yes", "merge it") is the freshest thing the user said; keep what it answered.
   if (latest && current && latest !== current && !latest.text.trim().startsWith('/')) {
     const before = replyBefore(es, latest.ts);
@@ -625,9 +664,10 @@ export function buildHandoff(sessionId: string, transcriptPath: string | undefin
   // With git, the uncommitted files and the commits made this session come from git itself (it sees shell edits too).
   if (git) block(6, 10, [commitsLine(git)].filter(Boolean));
   else block(6, 10, edited.size ? [`Files changed: ${top(edited).slice(0, 15).join(', ')}`] : []);
-  const recent = substantive.filter((p) => p !== current).slice(-3);
+  // the first request has its own line below ("Started with"): not twice
+  const recent = substantive.filter((p) => p !== current && p !== larger && p !== first).slice(-3);
   block(7, 11, recent.length ? ['Earlier requests:', ...recent.map((p) => `- ${oneLine(p.text, 200)}`)] : []);
-  if (first && current && first !== current && !isTrivialPrompt(first.text)) block(8, 12, [`Started with: ${oneLine(first.text, 140)}`]);
+  if (first && current && first !== current && first !== larger && !isTrivialPrompt(first.text)) block(8, 12, [`Started with: ${oneLine(first.text, 140)}`]);
   const did = meaningfulCommands(cmds);
   block(9, 13, did.length ? [`Recent commands: ${did.join(' · ')}`] : []);
   const readOnly = top(read).filter((f) => !edited.has(f));

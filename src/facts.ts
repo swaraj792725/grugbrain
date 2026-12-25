@@ -5,7 +5,7 @@
  * so auto-recall has good material later.
  */
 
-import { isJunkNote, similarity } from './memory/store.js';
+import { isJunkNote, similarity, statesCause, statesDecision } from './memory/store.js';
 import { isSynthetic } from './synthetic.js';
 import { quotedOnly, transcriptEntriesFrom } from './handoff.js';
 
@@ -132,8 +132,8 @@ export function scanFacts(transcriptPath: string | undefined, offset = 0, failed
       if (NARRATION.test(s)) continue;
       // Causes count when they follow a failure, or say "root cause" outright.
       if (quotedOnly(s, CAUSE) || quotedOnly(s, DECISION)) continue; // talking about the words, not stating a cause or decision
-      if (CAUSE.test(s) && (idx - lastErrorAt <= 12 || /root cause/i.test(s))) push('cause', /^root cause/i.test(s) ? s : `Root cause: ${s}`, ts);
-      else if (DECISION.test(s)) push('decision', s, ts);
+      if (CAUSE.test(s) && statesCause(s) && (idx - lastErrorAt <= 12 || /root cause/i.test(s))) push('cause', /^root cause/i.test(s) ? s : `Root cause: ${s}`, ts);
+      else if (DECISION.test(s) && statesDecision(s)) push('decision', s, ts);
     }
   });
   const out: Fact[] = [];

@@ -45,7 +45,7 @@ import { BATCH_RULE, batchNudge } from './batching.js';
 import { lightAgentModel } from './routing.js';
 import { startBlocksInContext } from './resume.js';
 import { stripPrivate } from './privacy.js';
-import { isSynthetic } from './synthetic.js';
+import { isSynthetic, typedText } from './synthetic.js';
 import { dangerReason, dangerText } from './danger.js';
 import { proofCheck } from './proof.js';
 import { recordReplies } from './bridge.js';
@@ -173,9 +173,11 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
     }
 
     case 'user-prompt': {
-      const prompt = input.prompt || '';
+      // The app glues its own notes in front of a typed message: only the typed part is the prompt.
+      const rawPrompt = input.prompt || '';
+      const prompt = typedText(rawPrompt);
       // Task notices, other sessions' messages, CI events: nobody typed these. They open a turn, nothing more.
-      if (isSynthetic(prompt)) {
+      if (isSynthetic(prompt) || (!prompt && rawPrompt.trim() !== '')) {
         appendBuffer(sid, { t: 'turn', ts: now });
         return null;
       }

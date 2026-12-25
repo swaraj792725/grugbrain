@@ -108,11 +108,53 @@ export interface NoteRef {
 /** Note kinds worth raising before an edit (pinned notes always are). */
 const EDIT_KINDS = new Set(['decision', 'cause', 'preference', 'rule', 'fix']);
 
-/** A stored "preference" that is really a line of code ("Stop: [h('Stop', 120)]"), read out of pasted or generated text. */
+/** A line of code ("Stop: [h('Stop', 120)]") or of a report ("never used, can hide: 48 skills"): pasted text, not an order. */
+const NOT_AN_ORDER = /^\w+\s*(?:[:=]\s*(?:[[{(]|async\b|function\b)|\([^)]*\)\s*[;,{]?$)|^never\s+(?!(?:need|feed|seed|embed|exceed|proceed|succeed|speed|shed|heed)\b)\w+ed\b/i;
+
+const CAUSE_FORM =
+  /\broot cause(?:\s*:|\s+(?:is|was|turned out)\b|\s+of\b[^.]{0,80}?\b(?:is|was)\b)|\bcaused by\b|\bthe (?:bug|issue|problem|error|failure|crash) (?:was|is|comes from)\b|\b(?:fails|failed|failing|broke|breaks|happens|happened) because\b|\bthe fix (?:was|is)\b|\bfixed (?:it )?by\b/i;
+
+/** "The root cause is a stale lock" states a cause; "find the root cause first" only names the idea. */
+export function statesCause(s: string): boolean {
+  const labelled = /^root cause:\s*\S/i.test(s);
+  const rest = s.replace(/^root cause:\s*/i, '');
+  if (labelled && !/\broot cause\b/i.test(rest)) return true; // "Root cause: <what it was>"
+  return CAUSE_FORM.test(rest);
+}
+
+const NOT_DECIDERS = /\b(?:it|grug|grugbrain|claude|which|that|app|model|hook|engine|code|program|tool|plugin|script|daemon|test|check)\s+(?:has |had |have |then |now |already )?decided\b/i;
+const DECISION_FORM = /\b(?:decision:|we chose|settled on|going with|we(?:'ll| will) (?:use|keep|go with)|convention is|agreed to)\b/i;
+
+/** "We decided to keep the name" is a decision; "it decided its hints were unused" tells what a program did. */
+export function statesDecision(s: string): boolean {
+  return !NOT_DECIDERS.test(s) || DECISION_FORM.test(s);
+}
+
+/** The command of a "Command that works here" note without its pipes and redirects; '' when it is a chain of several. */
+export function commandOf(label: string): string {
+  const m = label.match(/^Command that works here: `(.+)`$/s);
+  if (!m) return '';
+  const cmd = m[1].replace(/^\s*cd\s+[^&;]+&&\s*/, '').trim();
+  const mask = cmd.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (q) => '_'.repeat(q.length)); // quoted | > ; are arguments
+  if (mask.includes(';') || mask.includes('\n')) return '';
+  const cut = mask.search(/\s*(?:\||(?:(?<=\s)\d|&)?>|<)/);
+  const bare = (cut < 0 ? cmd : cmd.slice(0, cut)).trim();
+  return bare.length <= 120 ? bare : '';
+}
+
+/**
+ * A stored note that should not be shown: a "preference" read out of pasted or generated text, or a sentence an older,
+ * looser rule took from a reply ("...then applying the fix batch"). Checked when notes are read, so notes already
+ * stored are covered too.
+ */
 export function isJunkNote(n: { label: string; data?: any }): boolean {
   if (n.data?.pinned && !n.data?.auto) return false; // typed with remember: the user's own words
+  if (n.data && !n.data.pinned && !n.data.kind) return !noteWorthy(n.label); // taken from a reply: today's rule decides
+  // Facts stored by an older scan: a sentence that only names "the root cause", or tells what a program "decided".
+  if (n.data?.kind === 'cause') return !statesCause(n.label);
+  if (n.data?.kind === 'decision') return !statesDecision(n.label);
   const m = n.label.match(/^User preference:\s*(.*)$/s);
-  return !!m && /^\w+\s*(?:[:=]\s*(?:[[{(]|async\b|function\b)|\([^)]*\)\s*[;,{]?$)/.test(m[1]);
+  return !!m && NOT_AN_ORDER.test(m[1]);
 }
 
 function noteRefs(db: MemoryDB): NoteRef[] {
@@ -289,10 +331,18 @@ export function keywords(text: string, max = 5): string[] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, max).map(([w]) => w);
 }
 
-const NOTE_RE = /\b(root cause|the fix|fixed by|fixed it|decided|decision|we chose|chose to|because|note that|important|gotcha|workaround|caveat|todo|must not|never|always|convention)\b/i;
+// "the fix" counts when the sentence says what it was ("the fix is to ...", "the fix: ..."), not as a label ("the fix branch").
+const NOTE_RE = /\b(?:root cause|the fix(?=:|\s+(?:was|is|for|to)\b)|fixed by|fixed it|decided|decision|we chose|chose to|because|note that|important|gotcha|workaround|caveat|todo|must not|never|always|convention)\b/i;
+/** "Status: all tests pass", a table row: what was going on at that moment. */
+const PROGRESS = /^(?:status|progress|update|next step|plan)\s*:|^\||(?:\s\|\s.*){2,}/i;
 
 /** "It isn't merged yet, because..." is true for an hour, not a fact to keep. */
 const PASSING_STATE = /(?:\bnot|n['’]t)\b[^.;]{0,30}?\b(?:merged|pushed|committed|released|published|deployed)\s+yet\b|\bnot yet (?:been )?(?:merged|pushed|committed|released|published|deployed)\b/i;
+
+/** A sentence of a reply worth keeping: it states a cause, a fix, a decision, a rule or a caveat, and is not a progress line. */
+export function noteWorthy(s: string): boolean {
+  return NOTE_RE.test(s) && !PASSING_STATE.test(s) && !PROGRESS.test(s) && !/^(let me|i'll|i will|now i|next,? i)/i.test(s);
+}
 
 export function extractNotes(text: string, max = 3): string[] {
   const out: string[] = [];
@@ -300,9 +350,7 @@ export function extractNotes(text: string, max = 3): string[] {
   for (const raw of clean.split(/(?<=[.!?])\s+|\n+/)) {
     const s = raw.replace(/^[\s\-*#>\d.)]+/, '').trim();
     if (s.length < 30 || s.length > 240) continue;
-    if (!NOTE_RE.test(s)) continue;
-    if (PASSING_STATE.test(s)) continue;
-    if (/^(let me|i'll|i will|now i|next,? i)/i.test(s)) continue;
+    if (!noteWorthy(s)) continue;
     out.push(s);
     if (out.length >= max) break;
   }

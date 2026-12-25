@@ -5,7 +5,7 @@
  */
 
 import { estimateTokens } from '../tokens.js';
-import { isJunkNote, keywords, MemNode, MemoryDB, neighbors, projectName, projectNodes, score, similarity } from './store.js';
+import { commandOf, isJunkNote, keywords, MemNode, MemoryDB, neighbors, projectName, projectNodes, score, similarity } from './store.js';
 
 function ago(ts: number, now = Date.now()): string {
   const m = Math.round((now - ts) / 60000);
@@ -57,13 +57,24 @@ export function buildBrief(db: MemoryDB, project: string, budgetTokens: number, 
     b.add(`  ended with: ${last.data.outcome}`);
     ids.push(last.id);
   }
+  // Pinned notes first, then facts with a kind (decisions, causes, preferences). Sentences kept from replies are
+  // looser: they only fill a thin list (recall still finds them for a matching prompt). Commands share one line.
   const pinned = notes.filter((n) => n.data?.pinned);
-  const other = notes.filter((n) => !n.data?.pinned);
-  if (pinned.length || other.length) b.add('Remembered:');
-  for (const n of [...pinned, ...other].slice(0, 12)) {
+  const facts = notes.filter((n) => !n.data?.pinned && n.data?.kind && n.data.kind !== 'command');
+  const loose = notes.filter((n) => !n.data?.pinned && !n.data?.kind);
+  const shown = [...pinned, ...facts].slice(0, 10);
+  if (shown.length < 3) shown.push(...loose.slice(0, 3 - shown.length));
+  const cmds = new Map<string, string>();
+  for (const n of notes) {
+    const c = !n.data?.pinned && n.data?.kind === 'command' ? commandOf(n.label) : '';
+    if (c && !cmds.has(c) && cmds.size < 4) cmds.set(c, n.id);
+  }
+  if (shown.length || cmds.size) b.add('Remembered:');
+  for (const n of shown) {
     if (!b.add(`- ${n.label}`)) break;
     ids.push(n.id);
   }
+  if (cmds.size && b.add(`- Command${cmds.size > 1 ? 's that work' : ' that works'} here: ${[...cmds.keys()].map((c) => `\`${c}\``).join(' · ')}`)) ids.push(...cmds.values());
   if (files.length) {
     const hot = files.slice(0, 10).map((f) => f.label);
     b.add(`Hot files: ${hot.join(', ')}`);

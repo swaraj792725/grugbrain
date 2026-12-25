@@ -107,10 +107,19 @@ export function alternatives(term: string): string[] {
   return out;
 }
 
-/** "ok", "yes", "go ahead", or fewer than 3 content words: nothing worth recalling. */
+const RESUME =
+  /\b(?:continue|carry on|keep going|go on|resume|pick (?:it |this |things )?(?:back )?up)\b[^.!?\n]{0,40}\b(?:where (?:you|we|i|it) (?:left|stopped)|from where|what you were doing)\b/i;
+
+/** "Please continue from where you left off" (the app writes it after a usage limit): the task is the one before it. */
+export function isResumePrompt(prompt: string): boolean {
+  const p = prompt.trim();
+  return p.length <= 220 && RESUME.test(p);
+}
+
+/** "ok", "yes", "go ahead", a plain "continue from where you left off", or fewer than 3 content words: nothing worth recalling. */
 export function isTrivialPrompt(prompt: string): boolean {
   const p = prompt.trim();
-  if (!p || TRIVIAL.test(p)) return true;
+  if (!p || TRIVIAL.test(p) || isResumePrompt(p)) return true;
   if (p.startsWith('/')) return true; // slash commands
   const words = (p.match(/[A-Za-z0-9_][A-Za-z0-9_./-]*/g) || []).filter((w) => w.length >= 3 && !STOP.has(w.toLowerCase()));
   return words.length < 3;
