@@ -15,7 +15,11 @@ const OPUS = 'claude-opus-5-5';
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const def = (name: string, chars = 40000, extra: object = {}) => ({ name, description: 'x'.repeat(chars), input_schema: { type: 'object' }, ...extra });
-const shape = (at: number, tools: unknown[]) => ({ type: 'api-request-shape', timestamp: iso(at), shape: { tools } });
+/** a request with tool search on; `bare` is one without it */
+const bare = (at: number, tools: unknown[]) => ({ type: 'api-request-shape', timestamp: iso(at), shape: { tools } });
+const shape = (at: number, tools: unknown[]) => bare(at, [def('ToolSearch', 10), ...tools]);
+const delta = (at: number, extra: object) => ({ type: 'attachment', timestamp: iso(at), attachment: { type: 'deferred_tools_delta', ...extra } });
+const loadedBy = (at: number, loaded: string[]) => ({ type: 'user', timestamp: iso(at), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: loaded.map((tool_name) => ({ type: 'tool_reference', tool_name })) }] } });
 const listing = (at: number, names: string[]) => ({ type: 'attachment', timestamp: iso(at), cwd: CWD, attachment: { type: 'deferred_tools_delta', addedNames: names } });
 const boundary = (at: number) => ({ type: 'system', subtype: 'compact_boundary', timestamp: iso(at) });
 const origin = (cwd = CWD, entrypoint = 'claude-desktop') => ({ type: 'user', cwd, entrypoint, timestamp: iso(NOW - 12 * DAY), message: { role: 'user', content: 'hi' } });
@@ -64,7 +68,7 @@ describe('tooluse', () => {
   const stateOf = (f: string) => index().files[f];
   const repliesIn = (f: string) => [...stateOf(f).segs, ...(stateOf(f).cur ? [stateOf(f).cur] : [])].reduce((n: number, s: any) => n + s.n, 0);
   const forceSearch = () => fs.writeFileSync(process.env.GRUG_MANAGED_SETTINGS!, JSON.stringify({ env: { ENABLE_TOOL_SEARCH: 'force' } }));
-  const groupOf = (name: string, opts = {}) => deferPlan(CWD, { force: true, ...opts }).groups.find((g) => g.group === name)!;
+  const groupOf = (name: string, opts = {}) => deferPlan({ force: true, ...opts }).groups.find((g) => g.group === name)!;
 
   /** A project with a big unused server, a server used in every segment, core tools and a tiny tool. */
   function project(sid = 's1') {
@@ -147,7 +151,7 @@ describe('tooluse', () => {
       updateToolUse();
       expect(stateOf(f).segs).toEqual([]);
       expect(stateOf(f).cur).toBeUndefined();
-      expect(index().tools[CWD]).toBeUndefined();
+      expect(index().tools).toEqual({});
       append('s1', [reply(NOW - DAY)]);
       updateToolUse();
       expect(stateOf(f).cur).toBeUndefined();
@@ -198,8 +202,7 @@ describe('tooluse', () => {
       expect(updateToolUse().more).toBe(false);
     });
 
-    // a half-written last line is not work that waits for another pass
-    it.skip('BUG: more is true for any unread tail, also when no limit was hit', () => {
+        it('a half-written last line is not work that waits for another pass', () => {
       const f = append('s1', [origin(), reply(NOW - DAY)]);
       fs.appendFileSync(f, '{"type":"assistant"');
       stamp(f);
@@ -216,43 +219,43 @@ describe('tooluse', () => {
         const cfg = loadConfig();
         cfg.appSlim = { ...cfg.appSlim, enabled: true, tools: true, [key]: false };
         saveConfig(cfg);
-        expect(deferPlan(CWD, { force: true })).toMatchObject({ tools: [], off: 'off' });
+        expect(deferPlan({ force: true })).toMatchObject({ tools: [], off: 'off' });
       }
     });
 
     it('needs tool search for certain, or force', () => {
       project();
       updateToolUse();
-      expect(deferPlan(CWD)).toMatchObject({ tools: [], off: 'no tool search' });
+      expect(deferPlan()).toMatchObject({ tools: [], off: 'no tool search' });
       process.env.ENABLE_TOOL_SEARCH = 'auto';
-      expect(deferPlan(CWD).off).toBe('no tool search');
+      expect(deferPlan().off).toBe('no tool search');
       for (const v of ['true', 'force']) {
         process.env.ENABLE_TOOL_SEARCH = v;
-        expect(deferPlan(CWD).off, v).toBeUndefined();
+        expect(deferPlan().off, v).toBeUndefined();
       }
       delete process.env.ENABLE_TOOL_SEARCH;
-      expect(deferPlan(CWD, { force: true }).off).toBeUndefined();
+      expect(deferPlan({ force: true }).off).toBeUndefined();
       forceSearch();
-      expect(deferPlan(CWD).off).toBeUndefined();
+      expect(deferPlan().off).toBeUndefined();
     });
 
-    it('says no data for an unknown project', () => {
-      expect(deferPlan('/nowhere', { force: true })).toMatchObject({ tools: [], off: 'no data' });
+    it('says no data before any tool was seen', () => {
+      expect(deferPlan({ force: true })).toMatchObject({ tools: [], off: 'no data' });
     });
 
     it('plans the unused server, keeps used, core, kept and tiny ones', () => {
       project();
       updateToolUse();
-      const plan = deferPlan(CWD, { force: true });
+      const plan = deferPlan({ force: true });
       expect(plan.tools).toEqual(['mcp__big__a', 'mcp__big__b']);
       const why = Object.fromEntries(plan.groups.map((g) => [g.group, g.why]));
       expect(why).toMatchObject({ Read: 'core', Bash: 'core', Tiny: 'small', mcp__used: 'used' });
-      expect(plan.basis).toMatchObject({ segs: 20, allSegs: 20, replies: 10, ctx: 100000, model: OPUS });
+      expect(plan.basis).toMatchObject({ segs: 20, replies: 10, ctx: 100000, model: OPUS });
       expect(plan.tokens).toBeGreaterThan(19000);
       const cfg = loadConfig();
       cfg.appSlim.keepTools = ' mcp__big , Other';
       saveConfig(cfg);
-      expect(deferPlan(CWD, { force: true }).tools).toEqual([]);
+      expect(deferPlan({ force: true }).tools).toEqual([]);
       expect(groupOf('mcp__big').why).toBe('kept');
     });
 
@@ -263,8 +266,7 @@ describe('tooluse', () => {
       expect(groupOf('mcp__big', { now: NOW + 2 * DAY }).defer).toBe(true);
     });
 
-    // dates a group by its earliest request, not the last one of a pass
-    it.skip('BUG: only the last request of a chunk is noted, so an old group looks new', () => {
+    it('dates a group by its earliest request, not the last one of a pass', () => {
       append('s1', [origin(), shape(NOW - 10 * DAY, [def('mcp__big__a')]), ...segments(20), shape(NOW - DAY, [def('mcp__big__a')])]);
       updateToolUse();
       expect(groupOf('mcp__big').why).toBeUndefined();
@@ -273,61 +275,131 @@ describe('tooluse', () => {
     it('keeps a planned group until its use reaches the full break-even', () => {
       project();
       updateToolUse();
-      deferPlan(CWD, { force: true, save: true });
+      deferPlan({ force: true, save: true });
       append('s1', segments(3, ['mcp__big__a', 'mcp__used__go']));
       updateToolUse();
-      const row = groupOf('mcp__big');
+      const later = { now: NOW + 4 * DAY };
+      const row = groupOf('mcp__big', later);
       const even = breakEven(row.tokens, 10, 100000, OPUS);
       expect(row.p).toBeGreaterThan(even * 0.5);
       expect(row.p).toBeLessThan(even);
       expect(row.defer).toBe(true);
       // without the saved plan the same use is not rare enough
       const db = index();
-      db.plans = {};
+      delete db.plan;
       fs.writeFileSync(path.join(sb.dir(), '.grug', 'tooluse.json'), JSON.stringify(db));
-      expect(groupOf('mcp__big').why).toBe('used');
-      deferPlan(CWD, { force: true });
+      expect(groupOf('mcp__big', later).why).toBe('used');
+      fs.writeFileSync(path.join(sb.dir(), '.grug', 'tooluse.json'), JSON.stringify({ ...db, plan: { at: NOW, tools: ['mcp__big__a', 'mcp__big__b'] } }));
       append('s1', segments(10, ['mcp__big__a']));
       updateToolUse();
-      expect(groupOf('mcp__big').why).toBe('used');
+      expect(groupOf('mcp__big', later).why).toBe('used');
     });
 
     it('stores the plan only with save, and restamps it only when the tools change', () => {
       project();
       updateToolUse();
-      deferPlan(CWD, { force: true });
-      expect(index().plans[CWD]).toBeUndefined();
-      deferPlan(CWD, { force: true, save: true });
-      expect(index().plans[CWD]).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'] });
-      deferPlan(CWD, { force: true, save: true, now: NOW + 1000 });
-      expect(index().plans[CWD].at).toBe(NOW);
+      deferPlan({ force: true });
+      expect(index().plan).toBeUndefined();
+      deferPlan({ force: true, save: true });
+      expect(index().plan).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'] });
+      deferPlan({ force: true, save: true, now: NOW + 1000 });
+      expect(index().plan.at).toBe(NOW);
       const cfg = loadConfig();
       cfg.appSlim.keepTools = 'mcp__big';
       saveConfig(cfg);
-      deferPlan(CWD, { force: true, save: true, now: NOW + 2000 });
-      expect(index().plans[CWD]).toEqual({ at: NOW + 2000, tools: [] });
+      deferPlan({ force: true, save: true, now: NOW + 2000 });
+      expect(index().plan).toEqual({ at: NOW + 2000, tools: [] });
     });
 
-    // takes the model of the newest chat
-    it.skip('BUG: newestModel compares scan time, and files are scanned newest first', () => {
-      project('s1');
-      append('new', [origin(), reply(NOW - DAY, [], { model: 'claude-opus-5-5' })], NOW);
-      append('old', [origin(), reply(NOW - 9 * DAY, [], { model: 'claude-fable-5-2' })], NOW - 9 * DAY);
-      fs.utimesSync(fileOf('s1'), new Date(NOW - 1000), new Date(NOW - 1000));
-      updateToolUse();
-      expect(deferPlan(CWD, { force: true }).basis.model).toBe('claude-opus-5-5');
-    });
-
-    // keeps a plan in daily use however long it has not changed
-    it.skip('BUG: prune drops a plan whose tool set has not changed for 30 days', () => {
+    it('holds a fresh plan for 3 days, but keeps a kept tool at once', () => {
       project();
       updateToolUse();
-      deferPlan(CWD, { force: true, save: true });
+      deferPlan({ force: true, save: true });
+      // the planned server is now used everywhere, and another big one is never used
+      append('s1', [shape(NOW - 9 * DAY, [def('mcp__other__a')]), ...segments(30, ['mcp__big__a'], NOW)]);
+      updateToolUse();
+      const inside = deferPlan({ force: true, save: true, now: NOW + 2 * DAY });
+      expect(inside.tools).toEqual(['mcp__big__a', 'mcp__big__b']);
+      expect(groupOf('mcp__other', { now: NOW + 2 * DAY }).why).toBe('held');
+      expect(index().plan.at).toBe(NOW);
+      expect(groupOf('mcp__big', { now: NOW + 4 * DAY }).why).toBe('used');
+      expect(groupOf('mcp__other', { now: NOW + 4 * DAY }).defer).toBe(true);
+      const cfg = loadConfig();
+      cfg.appSlim.keepTools = 'mcp__big';
+      saveConfig(cfg);
+      expect(deferPlan({ force: true, now: NOW + DAY }).tools).toEqual([]);
+      expect(groupOf('mcp__big', { now: NOW + DAY }).why).toBe('kept');
+    });
+
+    it('never plans a tool the app defers by itself in some chat', () => {
+      project();
+      append('s2', [origin(), listing(NOW - DAY, ['mcp__big__a']), shape(NOW - DAY, [def('Read')])]);
+      updateToolUse();
+      expect(groupOf('mcp__big').why).toBe('mixed');
+      expect(deferPlan({ force: true }).tools).toEqual([]);
+      // two weeks later that no longer counts
+      expect(groupOf('mcp__big', { now: NOW + 14 * DAY }).why).not.toBe('mixed');
+    });
+
+    it('leaves out what no request ever carried inline', () => {
+      project();
+      append('s2', [origin(), shape(NOW - 10 * DAY, [def('mcp__lazy__a', 40000, { defer_loading: true })])]);
+      updateToolUse();
+      expect(deferPlan({ force: true }).groups.map((g) => g.group)).not.toContain('mcp__lazy');
+    });
+
+    it('learns nothing from a request without ToolSearch, nor from a subagent or a terminal chat', () => {
+      project();
+      append('s2', [origin(), listing(NOW - DAY, ['mcp__big__a']), bare(NOW - DAY, [def('mcp__bare__a')])]);
+      append('cli', [origin(CWD, 'cli'), shape(NOW - DAY, [def('mcp__term__a')]), reply(NOW - DAY)]);
+      const sub = path.join(path.dirname(fileOf('s1')), 's1', 'subagents', 'agent-1.jsonl');
+      fs.mkdirSync(path.dirname(sub), { recursive: true });
+      fs.writeFileSync(sub, text([origin(), shape(NOW - DAY, [def('mcp__sub__a')])]));
+      updateToolUse();
+      updateToolUse([sub]);
+      expect(Object.keys(index().tools)).not.toEqual(expect.arrayContaining(['mcp__bare__a']));
+      expect(index().tools.mcp__term__a).toBeUndefined();
+      expect(index().tools.mcp__sub__a).toBeUndefined();
+      expect(groupOf('mcp__big').why).toBeUndefined();
+    });
+
+    it('makes no plan before one pass has read everything', () => {
+      const f = project();
+      process.env.ENABLE_TOOL_SEARCH = 'true';
+      expect(updateToolUse(undefined, { maxBytes: Math.floor(fs.statSync(f).size / 2) }).more).toBe(true);
+      expect(deferPlan()).toMatchObject({ tools: [], off: 'still reading' });
+      expect(index().full).toBeUndefined();
+      updateToolUse();
+      expect(index().full).toBe(NOW);
+      expect(deferPlan().off).toBeUndefined();
+    });
+
+    it('drops the stored plan when saving while gated off', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      deferPlan({ save: true });
+      expect(index().plan).toBeUndefined();
+    });
+
+    it('prices with the model of most replies, not of the newest chat', () => {
+      project('s1');
+      append('new', [origin(), reply(NOW - 100, [], { model: 'claude-fable-5-2' })], NOW);
+      append('old', [origin(), reply(NOW - 9 * DAY), reply(NOW - 9 * DAY)], NOW - 9 * DAY);
+      fs.utimesSync(fileOf('s1'), new Date(NOW - 1000), new Date(NOW - 1000));
+      updateToolUse();
+      expect(deferPlan({ force: true }).basis.model).toBe('claude-opus-5-5');
+    });
+
+    it('keeps a plan in daily use however long it has not changed', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
       const later = NOW + 31 * DAY;
       vi.setSystemTime(later);
       append('s1', [listing(later, ['mcp__big__a', 'mcp__big__b']), shape(later, [def('Read')]), reply(later)]);
       updateToolUse();
-      expect(deferEffect(CWD).planned).toBe(2);
+      expect(deferEffect().planned).toBe(2);
     });
   });
 
@@ -336,13 +408,13 @@ describe('tooluse', () => {
     function withPlan() {
       project();
       updateToolUse();
-      deferPlan(CWD, { force: true, save: true });
+      deferPlan({ force: true, save: true });
     }
     const cutRequest = (at: number) => [listing(at, planned), shape(at, [def('Read'), def('Bash'), def('mcp__used__go')])];
 
     it('claims nothing before a request after the plan', () => {
       withPlan();
-      expect(deferEffect(CWD)).toEqual({ planned: 2, plannedAt: NOW, cut: 0, cutTokens: 0, seenAt: 0 });
+      expect(deferEffect()).toEqual({ planned: 2, plannedAt: NOW, cut: 0, cutTokens: 0, seenAt: 0 });
       expect(deferSaved()).toEqual({ replies: 0, tokens: 0, usd: 0 });
     });
 
@@ -350,20 +422,19 @@ describe('tooluse', () => {
       withPlan();
       append('s1', [listing(NOW + 1000, planned), shape(NOW + 1000, [def('mcp__big__a'), def('mcp__big__b')])]);
       updateToolUse();
-      expect(deferEffect(CWD)).toMatchObject({ cut: 0, cutTokens: 0, seenAt: NOW + 1000 });
+      expect(deferEffect()).toMatchObject({ cut: 0, cutTokens: 0, seenAt: NOW + 1000 });
       append('s1', cutRequest(NOW + 2000));
       updateToolUse();
-      const e = deferEffect(CWD);
+      const e = deferEffect();
       expect(e).toMatchObject({ cut: 2, seenAt: NOW + 2000 });
       expect(e.cutTokens).toBeGreaterThan(19000);
-      expect(deferEffect('/nowhere')).toEqual({ planned: 0, plannedAt: 0, cut: 0, cutTokens: 0, seenAt: 0 });
     });
 
     it('books replies that left tools out, at the chat model price, net of loading one back', () => {
       withPlan();
       append('s1', cutRequest(NOW));
       updateToolUse();
-      const { cutTokens } = deferEffect(CWD);
+      const { cutTokens } = deferEffect();
       append('s1', [reply(NOW), reply(NOW)]);
       updateToolUse();
       const s = deferSaved();
@@ -376,14 +447,56 @@ describe('tooluse', () => {
       expect(deferSaved().tokens).toBeLessThan(0);
     });
 
-    // credits nothing to replies whose requests carried the tools again
-    it.skip('BUG: replies are credited against the previous pass\'s request', () => {
+    it('credits nothing to replies whose requests carried the tools again', () => {
       withPlan();
       append('s1', cutRequest(NOW));
       updateToolUse();
       append('s1', [shape(NOW + 1000, planned.map((n) => def(n))), reply(NOW + 1000), reply(NOW + 1000)]);
       updateToolUse();
       expect(deferSaved().replies).toBe(0);
+    });
+
+    it('charges a tool loaded through ToolSearch once and credits nothing for it afterwards', () => {
+      withPlan();
+      append('s1', [...cutRequest(NOW), reply(NOW)]);
+      updateToolUse();
+      const { cutTokens } = deferEffect();
+      const before = deferSaved().tokens;
+      append('s1', [reply(NOW, ['ToolSearch']), loadedBy(NOW, ['mcp__big__a']), reply(NOW)]);
+      updateToolUse();
+      const afterLoad = deferSaved().tokens;
+      // one full credit for the searching reply, then the charge and half a credit
+      const half = cutTokens / 2;
+      expect(afterLoad - before).toBeLessThan(cutTokens + half - 100000);
+      append('s1', [reply(NOW, ['mcp__big__a'])]);
+      updateToolUse();
+      expect(deferSaved().tokens - afterLoad).toBeCloseTo(half, -1);
+    });
+
+    it.each(['readdedNames', 'surfacedNames', 'loadedBeforeSummaryNames'])('treats %s as loaded: no charge, no credit', (key) => {
+      withPlan();
+      append('s1', [...cutRequest(NOW), delta(NOW, { [key]: planned }), reply(NOW, ['mcp__big__a'])]);
+      updateToolUse();
+      expect(deferSaved()).toMatchObject({ replies: 1, tokens: 0 });
+      // gone again after a compaction
+      append('s1', [boundary(NOW), reply(NOW)]);
+      updateToolUse();
+      expect(deferSaved().tokens).toBeGreaterThan(19000);
+    });
+
+    it('earns nothing in a chat first seen in its middle, until a compaction', () => {
+      withPlan();
+      const pad = 'z'.repeat(17 * 1024 * 1024);
+      const f = append('big', [origin(), pad, origin(), ...cutRequest(NOW), reply(NOW)]);
+      updateToolUse();
+      expect(stateOf(f).part).toBe(true);
+      expect(deferEffect().cut).toBe(2);
+      expect(deferSaved().replies).toBe(0);
+      expect(deferPlan({ force: true }).basis.segs).toBe(20);
+      append('big', [boundary(NOW), reply(NOW)]);
+      updateToolUse();
+      expect(stateOf(f).segs).toEqual([]);
+      expect(deferSaved().replies).toBe(1);
     });
   });
 
@@ -398,7 +511,7 @@ describe('tooluse', () => {
       saveConfig(cfg);
       append('s1', [origin(), shape(NOW - 10 * DAY, [...core, ...kept, ...free].map((n) => def(n, 100000))), ...segments(40)]);
       updateToolUse();
-      const plan = deferPlan(CWD, { force: true, save: true });
+      const plan = deferPlan({ force: true, save: true });
       expect([...plan.tools].sort()).toEqual([...free].sort());
       expect(plan.tools.filter((n) => neverDefer(n, ['Workflow', 'mcp__Claude*']))).toEqual([]);
     });
@@ -407,8 +520,8 @@ describe('tooluse', () => {
   describe('bad input never throws', () => {
     const calls = () => {
       updateToolUse();
-      deferPlan(CWD, { force: true, save: true });
-      deferEffect(CWD);
+      deferPlan({ force: true, save: true });
+      deferEffect();
       deferSaved();
     };
 
@@ -446,6 +559,9 @@ describe('tooluse', () => {
       append('s1', [origin(), shape(NOW - 10 * DAY, names.map((n) => def(n, 2000))), listing(NOW - DAY, names), reply(NOW - DAY, names), boundary(NOW - DAY)]);
       expect(calls).not.toThrow();
       expect(calls).not.toThrow();
+      const known = Object.keys(index().tools);
+      expect(known).toContain('toString');
+      expect(known).not.toContain('constructor');
     });
 
     it('a line longer than one read is stepped over', () => {
@@ -467,11 +583,10 @@ describe('tooluse', () => {
       }
     });
 
-    // an index with damaged entries
-    it.skip('BUG: a null or segs-less entry in tooluse.json throws', () => {
+    it('a null or segs-less entry in tooluse.json is dropped', () => {
       const db = path.join(sb.dir(), '.grug', 'tooluse.json');
       fs.mkdirSync(path.dirname(db), { recursive: true });
-      for (const bad of [{ v: 1, files: { a: null } }, { v: 1, files: { a: { v: 1, cwd: CWD } }, tools: { [CWD]: { T: [1, 1, 1] } } }]) {
+      for (const bad of [{ v: 2, files: { a: null }, tools: {} }, { v: 2, files: { a: { v: 2 } }, tools: { T: [1, 1, 1], U: null }, plan: {} }]) {
         fs.writeFileSync(db, JSON.stringify(bad));
         expect(calls, JSON.stringify(bad)).not.toThrow();
       }
