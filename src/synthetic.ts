@@ -30,18 +30,43 @@ const SYNTHETIC = new RegExp(
   'i'
 );
 
+/**
+ * A note opening with its end on the same line and more words after it: a person writing about the tag, since the
+ * app puts a line break after its notes. Another tag right after the end is another note, not a person's words.
+ */
+const ABOUT_THE_TAG = /^\s*<system-reminder>[^\n]*<\/system-reminder>[ \t]*[^\s<]/i;
+
 /** True when the text of a "user" turn was written by the app or another agent, not typed as a request. */
 export function isSynthetic(text: string | null | undefined): boolean {
-  return typeof text === 'string' && SYNTHETIC.test(text);
+  return typeof text === 'string' && SYNTHETIC.test(text) && !ABOUT_THE_TAG.test(text);
 }
 
-const REMINDER = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/i;
-const REMINDER_END = /\s*<system-reminder>(?:(?!<system-reminder>)[\s\S])*?<\/system-reminder>\s*$/i;
+/** One leading note; its body never runs past another opening tag that starts a line. */
+const REMINDER = /^\s*<system-reminder>(?:(?!\n<system-reminder>)[\s\S])*?<\/system-reminder>(?:[ \t\r]*(?=\n)\s*|\s*$)/i;
+const REMINDER_CLOSE = '</system-reminder>';
+
+/** The text without the note blocks at its end. Plain string steps: a regex anchored at the end backtracks on long blank runs. */
+function withoutTrailingReminders(text: string): string {
+  let s = text.trimEnd();
+  for (let i = 0; i < 20 && s.slice(-REMINDER_CLOSE.length).toLowerCase() === REMINDER_CLOSE; i++) {
+    let at = -1;
+    for (const m of s.matchAll(/(?<![^\n])<system-reminder>/gi)) at = m.index;
+    if (at < 0) break;
+    s = s.slice(0, at).trimEnd();
+  }
+  return s;
+}
 
 /**
  * What the person typed, without the notes the app glues on: it puts `<system-reminder>` sections before (and after)
  * a typed message, in the same text or as text blocks of their own. A turn that starts with such a note is therefore
  * not a system turn until the notes are off it. Empty when nothing typed is left.
+ *
+ * The app puts a line break (or the end of the text) after a leading note and before an appended one, and notes follow
+ * each other on new lines, so a tag inside the person's own sentence stays. Two cases cannot be told apart: a block
+ * pasted on lines of its own at the start or end looks like an app note and is taken off too; and a note whose body has
+ * a line starting with the opening tag is read as two (a leading one is then not taken off, an appended one is cut only
+ * from that line).
  */
 export function typedText(content: unknown): string {
   if (Array.isArray(content)) {
@@ -54,6 +79,5 @@ export function typedText(content: unknown): string {
   if (typeof content !== 'string') return '';
   let s = content;
   for (let i = 0; i < 20 && REMINDER.test(s); i++) s = s.replace(REMINDER, '');
-  for (let i = 0; i < 20 && REMINDER_END.test(s); i++) s = s.replace(REMINDER_END, '');
-  return s.trim();
+  return withoutTrailingReminders(s).trim();
 }

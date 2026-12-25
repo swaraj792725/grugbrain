@@ -108,12 +108,62 @@ export function alternatives(term: string): string[] {
 }
 
 const RESUME =
-  /\b(?:continue|carry on|keep going|go on|resume|pick (?:it |this |things )?(?:back )?up)\b[^.!?\n]{0,40}\b(?:where (?:you|we|i|it) (?:left|stopped)|from where|what you were doing)\b/i;
+  /\b(?:continue|carry on|keep going|go on|resume|pick (?:it |this |things )?(?:back )?up)\b([^.!?\n]{0,40})\b(?:where (?:you|we|i|it) (?:left|stopped)|from where|what you were doing)\b/i;
 
-/** "Please continue from where you left off" (the app writes it after a usage limit): the task is the one before it. */
+/** What may stand before the resume phrase in its sentence: filler and the punctuation left around a removed statement. */
+const RESUME_LEAD = /^(?:[\s,;:.\-\u2013\u2014]|(?:please|ok|okay|now|so|hey|hi|can you|could you|just|and|but|then|anyway|alright|well|plus)\b)*$/i;
+const RESUME_FILLER = new Set(['please', 'thanks', 'thank', 'again', 'now', 'off', 'okay', 'hey', 'just', 'then', 'anyway', 'alright', 'well', 'plus']);
+
+/** Who a "the work stopped" statement can be about. */
+const WHO = "(?:(?:i|we|you|it)(?:['\u2019](?:ve|s|m))?|(?:the|my|our|this|your)\\s+(?:app|session|chat|connection|computer|laptop|machine|internet|network|power))";
+const LIMIT = '(?:(?:the|my|our|your)\\s+)?(?:(?:usage|rate|session|weekly|5-hour)\\s+)?(?:limit|quota)';
+const AUX = '(?:has|have|had|was|were|is|got)(?:\\s+(?:been|now|just))?';
+/** Statements that only say the work stopped. Each has to open its clause, so "handle a quota reset" stays a request. */
+const STOPPED = new RegExp(
+  '(^|[.!?,;:\\n]|\\b(?:and|but|so|because|ok|okay|hey|hi|well|anyway|alright|sorry|then|now)\\b)[ \\t]*(?:' +
+    [
+      `${WHO}\\s+(?:(?:have|had|just)\\s+)?(?:hit|reached|ran out of|run out of)\\s+${LIMIT}`,
+      `(?:${LIMIT}(?:\\s+${AUX})?|it(?:\\s+${AUX}|['\u2019]s(?:\\s+(?:been|now|just))?))\\s+reset`,
+      `${LIMIT}\\s+(?:${AUX}\\s+)?(?:ran out|run out|reached|hit|exceeded|used up)(?:\\s+(?:earlier|again|already))?`,
+      // with a detail after it ("the app crashed on login") it is a bug report, not a stop statement
+      `${WHO}\\s+(?:${AUX}\\s+)?(?:cut off|interrupted|crashed|restarted|timed out|died|froze|disconnected|dropped|went (?:down|out|off))(?=\\s*(?:$|[.!?,;:\\n]|(?:and|but|so|again)\\b))`,
+      "i(?:['\u2019]?m| am) back",
+      'back now',
+      'sorry about that'
+    ].join('|') +
+    ')\\b',
+  'gi'
+);
+const MEANWHILE = /\bwhile you were working\b/gi;
+
+/**
+ * "Please continue from where you left off" (the app writes it after a usage limit): the task is the one before it.
+ * True only when resuming is the whole message: statements that the work stopped are set aside, the phrase then opens
+ * its sentence after filler only, and hardly anything else is asked.
+ */
 export function isResumePrompt(prompt: string): boolean {
-  const p = prompt.trim();
-  return p.length <= 220 && RESUME.test(p);
+  const trimmed = prompt.trim();
+  if (trimmed.length > 220) return false;
+  const p = trimmed.replace(MEANWHILE, ' ').replace(STOPPED, '$1 ').trim();
+  const sentences = p.split(/(?<=[.!?])\s+|\n+/);
+  for (let at = 0; at < sentences.length; at++) {
+    const s = sentences[at];
+    const m = RESUME.exec(s);
+    if (!m || !RESUME_LEAD.test(s.slice(0, m.index))) continue;
+    const rest = [
+      ...sentences.slice(0, at),
+      // the words between the verb and "where" stay: they can name a job ("resume the upload from where ...")
+      m[1],
+      s.slice(m.index + m[0].length),
+      ...sentences.slice(at + 1)
+    ].join(' ');
+    return contentWords(rest).filter((w) => !RESUME_FILLER.has(w.toLowerCase().replace(/(?<![.\/-])[.\/-]+$/, ''))).length < 3;
+  }
+  return false;
+}
+
+function contentWords(text: string): string[] {
+  return (text.match(/[A-Za-z0-9_][A-Za-z0-9_./-]*/g) || []).filter((w) => w.length >= 3 && !STOP.has(w.toLowerCase()));
 }
 
 /** "ok", "yes", "go ahead", a plain "continue from where you left off", or fewer than 3 content words: nothing worth recalling. */
@@ -121,8 +171,7 @@ export function isTrivialPrompt(prompt: string): boolean {
   const p = prompt.trim();
   if (!p || TRIVIAL.test(p) || isResumePrompt(p)) return true;
   if (p.startsWith('/')) return true; // slash commands
-  const words = (p.match(/[A-Za-z0-9_][A-Za-z0-9_./-]*/g) || []).filter((w) => w.length >= 3 && !STOP.has(w.toLowerCase()));
-  return words.length < 3;
+  return contentWords(p).length < 3;
 }
 
 function countIn(hay: string, term: string): number {

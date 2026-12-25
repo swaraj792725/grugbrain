@@ -255,16 +255,16 @@ function assistantText(e: any): string {
   return c.filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('\n');
 }
 
-const PROMPT_NOISE = /^\s*(\[grugbrain|<system-reminder>|<command-|<local-command|Caveat:)/;
+const PROMPT_NOISE = /^\s*(\[grugbrain|<command-|<local-command|Caveat:)/;
 
 /** A real message typed by the user (not a tool result, not something injected by Claude Code or a hook). */
 function isPromptEntry(e: any): boolean {
   if (e?.type !== 'user' || e.isMeta) return false;
   const c = e.message?.content;
-  if (typeof c === 'string') return c.trim() !== '' && !PROMPT_NOISE.test(c) && !isSynthetic(c);
-  if (!Array.isArray(c) || c.some((b: any) => b?.type === 'tool_result')) return false;
-  const t = c.filter((b: any) => b?.type === 'text' && b.text).map((b: any) => b.text).join('\n');
-  return t.trim() !== '' && !PROMPT_NOISE.test(t) && !isSynthetic(t);
+  if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) return false;
+  // Only the typed part counts: the app can put its own note around an answer.
+  const t = typedText(c);
+  return t !== '' && !PROMPT_NOISE.test(t) && !isSynthetic(t);
 }
 
 /**
@@ -532,38 +532,58 @@ interface Block {
   lines: string[];
 }
 
+const normalised = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+
+/** Equal, or one is a cut copy of the other. A short opening ("yes", "merge it") is not a cut copy. */
+function sameOrCut(a: string, b: string): boolean {
+  const [short, long] = [normalised(a), normalised(b)].sort((x, y) => x.length - y.length);
+  return short === long || (short.length >= 60 && long.startsWith(short));
+}
+
 /**
  * Every message the user typed, oldest first, from both records. Neither is complete alone: the prompt hook does not
  * run for a message sent while a usage limit holds, and the transcript tail does not reach back far or hold a message
  * the app queued inside another turn. Older buffers hold system turns as prompts, and typed text behind the app's
- * own note: the typed part counts, a system turn never does.
+ * own note: the typed part counts, a system turn never does. An edited message and its replacement are transcript
+ * entries under the same parent: only the latest of them counts, and the earlier ones' buffer copies go with them.
  */
 function allPrompts(buf: BufferEvent[], es: any[]): Array<{ ts: number; text: string }> {
-  const out: Array<{ ts: number; text: string }> = [];
-  for (const e of buf) {
-    if (e.t !== 'prompt') continue;
-    const text = typedText(e.text);
-    if (text && !isSynthetic(text)) out.push({ ts: e.ts, text });
-  }
-  const key = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 60);
-  const have = new Map<string, number[]>();
-  for (const p of out) have.set(key(p.text), [...(have.get(key(p.text)) || []), p.ts]);
-  let added = false;
+  const typed: Array<{ ts: number; text: string; parent: string }> = [];
   for (const e of es) {
     if (e?.type !== 'user' || e.isMeta || e.isSidechain || e.isCompactSummary) continue;
     const c = e.message?.content;
     if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) continue;
     const text = typedText(c).slice(0, 2000);
     if (!text || isSynthetic(text)) continue;
-    const ts = Date.parse(e.timestamp) || 0;
-    // the same message from the hook: stamped within minutes of the transcript line
-    if ((have.get(key(text)) || []).some((x) => Math.abs(x - ts) < 10 * 60000)) continue;
-    out.push({ ts, text });
+    typed.push({ ts: Date.parse(e.timestamp) || 0, text, parent: typeof e.parentUuid === 'string' ? e.parentUuid : '' });
+  }
+  const latest = new Map<string, (typeof typed)[number]>();
+  for (const p of typed) {
+    if (p.parent && p.ts >= (latest.get(p.parent)?.ts ?? 0)) latest.set(p.parent, p);
+  }
+  const withdrawn = new Set(typed.filter((p) => p.parent && latest.get(p.parent) !== p));
+  // the same message in both records: stamped within minutes of each other
+  const near = (a: { ts: number; text: string }, b: { ts: number; text: string }) => Math.abs(a.ts - b.ts) < 10 * 60000 && sameOrCut(a.text, b.text);
+
+  const out: Array<{ ts: number; text: string }> = [];
+  for (const e of buf) {
+    if (e.t !== 'prompt') continue;
+    const p = { ts: e.ts, text: typedText(e.text) };
+    if (!p.text || isSynthetic(p.text)) continue;
+    let match: (typeof typed)[number] | undefined;
+    for (const q of typed) if (near(p, q) && (!match || Math.abs(q.ts - p.ts) < Math.abs(match.ts - p.ts))) match = q;
+    if (!match || !withdrawn.has(match)) out.push(p);
+  }
+  const hooked = out.slice();
+  let added = false;
+  for (const q of typed) {
+    if (withdrawn.has(q) || hooked.some((p) => near(p, q))) continue;
+    out.push({ ts: q.ts, text: q.text });
     added = true;
   }
   if (added) out.sort((a, b) => a.ts - b.ts);
-  // A message sent again after an edit: the later wording is the one that counts.
-  return out.filter((p, i) => !out.slice(i + 1).some((q) => q.ts - p.ts < 30 * 60000 && key(q.text) === key(p.text)));
+  // A message sent again: the later copy stays.
+  return out.filter((p, i) => !out.slice(i + 1).some((q) => q.ts - p.ts < 30 * 60000 && sameOrCut(q.text, p.text)));
 }
 
 export function buildHandoff(sessionId: string, transcriptPath: string | undefined, cwd: string, maxTokens = 1200, withGit = true): Handoff | null {

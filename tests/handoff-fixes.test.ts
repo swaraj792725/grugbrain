@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { useSandbox } from './helpers/sandbox.js';
 import { runHook } from '../src/hooks.js';
-import { buildHandoff, meaningfulCommands } from '../src/handoff.js';
+import { buildHandoff, meaningfulCommands, pendingQuestion } from '../src/handoff.js';
 import { addNote, appendBuffer, commandOf, extractNotes, isJunkNote, loadMemory, readBuffer, statesCause, statesDecision } from '../src/memory/store.js';
 import { buildBrief } from '../src/memory/brief.js';
 import { isResumePrompt, isTrivialPrompt } from '../src/relevance.js';
@@ -104,7 +104,7 @@ describe('handoff goal', () => {
   });
 
   it('keeps the later wording of a message sent again after an edit', () => {
-    const t = transcript([user(0, `${BIG} Stop there.`), user(2, `${BIG} Then run the whole suite.`), reply(3, 'On it.')]);
+    const t = transcript([user(0, `${BIG} Stop there.`, { parentUuid: 'p1', uuid: 'a' }), user(2, `${BIG} Then run the whole suite.`, { parentUuid: 'p1', uuid: 'b' }), reply(3, 'On it.')]);
     const h = buildHandoff('s4', t, cwd(), 1200, false)!;
     expect(h.text).toContain('Then run the whole suite.');
     expect(h.text).not.toContain('Stop there.');
@@ -127,6 +127,69 @@ describe('handoff goal', () => {
     const h = buildHandoff('s6', transcript([reply(2, 'Started.')]), cwd(), 1200, false)!;
     expect(h.text).toContain(`Goal: ${BIG}`);
     expect(h.text).not.toContain('The larger request before it');
+  });
+
+  it('keeps two requests that only share their opening', () => {
+    const open = 'In the file src/components/reports/ReportTable.tsx please can you';
+    const t = transcript([
+      user(0, `${open} add a CSV export button with tests`),
+      reply(5, 'Added.'),
+      user(15, `${open} fix the sort order of the date column`)
+    ]);
+    const h = buildHandoff('r1', t, cwd(), 1200, false)!;
+    expect(h.text).toContain('add a CSV export button');
+    expect(h.text).toContain('fix the sort order');
+  });
+
+  const OLD = 'Change the importer so quoted commas stay inside one field and add tests for that case';
+  const NEW = 'Change the parser so quoted commas stay inside one field and add specs for that case';
+
+  it('keeps only the later wording when two words changed under the same parent', () => {
+    const t = transcript([user(0, OLD, { parentUuid: 'p1', uuid: 'a' }), user(2, NEW, { parentUuid: 'p1', uuid: 'b' })]);
+    const h = buildHandoff('r2', t, cwd(), 1200, false)!;
+    expect(h.text).toContain('Change the parser');
+    expect(h.text).not.toContain('Change the importer');
+  });
+
+  it('drops the buffer copy of an edited message and keeps a prompt the transcript lacks', () => {
+    appendBuffer('r3', { t: 'prompt', ts: T0 - 60000, text: 'Write the release notes for the importer work' });
+    appendBuffer('r3', { t: 'prompt', ts: T0 + 1000, text: OLD });
+    appendBuffer('r3', { t: 'prompt', ts: T0 + 2 * 60000 + 1000, text: NEW });
+    const t = transcript([user(0, OLD, { parentUuid: 'p1', uuid: 'a' }), user(2, NEW, { parentUuid: 'p1', uuid: 'b' })]);
+    const h = buildHandoff('r3', t, cwd(), 1200, false)!;
+    expect(h.text).toContain('Change the parser');
+    expect(h.text).not.toContain('Change the importer');
+    expect(h.text).toContain('release notes');
+  });
+
+  it('keeps two wordings when there is no parent information', () => {
+    const h = buildHandoff('r4', transcript([user(0, OLD), user(2, NEW)]), cwd(), 1200, false)!;
+    expect(h.text).toContain('Change the parser');
+    expect(h.text).toContain('Change the importer');
+  });
+
+  it('keeps two different requests with different parents', () => {
+    const t = transcript([
+      user(0, 'add a test for the login page', { parentUuid: 'p1', uuid: 'a' }),
+      user(2, 'add a test for the logout page', { parentUuid: 'p2', uuid: 'b' })
+    ]);
+    const h = buildHandoff('r5', t, cwd(), 1200, false)!;
+    expect(h.text).toContain('add a test for the login page');
+    expect(h.text).toContain('add a test for the logout page');
+  });
+
+  it('lists a message sent twice once', () => {
+    const t = transcript([user(0, 'add a test for the login page'), user(5, 'add a test for the login page')]);
+    const h = buildHandoff('r6', t, cwd(), 1200, false)!;
+    expect(h.text.match(/add a test for the login page/g)).toHaveLength(1);
+  });
+
+  it('keeps a typed question about the note tag', async () => {
+    const asked = '<system-reminder> what does this tag mean? it ends with </system-reminder> right?';
+    await runHook('user-prompt', { session_id: 'r7', cwd: cwd(), prompt: asked });
+    expect(readBuffer('r7').filter((e) => e.t === 'prompt')).toHaveLength(1);
+    const h = buildHandoff('r8', transcript([user(0, asked)]), cwd(), 1200, false)!;
+    expect(h.text).toContain('what does this tag mean?');
   });
 });
 
@@ -224,5 +287,119 @@ describe('facts worth keeping', () => {
       addNote(db, 'q', s, now, { from: 's1' });
     const text = buildBrief(db, 'q', 600, 14, now).text;
     expect((text.match(/^- /gm) || []).length).toBe(3);
+  });
+});
+
+describe('resume, resend and noted answers', () => {
+  it('counts a resume phrase only when resuming is the whole message', () => {
+    for (const p of [
+      'I hit my usage limit while you were working, but it has reset now. Please continue from where you left off.',
+      'continue from where you left off',
+      'please carry on where you stopped',
+      'ok keep going from where we left off, thanks',
+      'resume what you were doing',
+      "I'm back, continue where you left off",
+      'The app crashed. Please continue from where you left off.',
+      'Sorry, I was cut off. Carry on where you stopped.',
+      'Sorry, my limit ran out. Please continue from where you left off.',
+      'Usage limit reached earlier. Continue from where you left off.',
+      'My laptop died. Please continue from where you left off.',
+      'we reached the rate limit, continue where you left off',
+      'I ran out of quota. my quota was reset, so continue where you left off',
+      'the limit has reset. you were interrupted, resume what you were doing',
+      'the session restarted and it timed out. back now, sorry about that. carry on where you stopped'
+    ]) expect(isResumePrompt(p), p).toBe(true);
+    for (const p of [
+      'Continue where you left off, but first fix the login redirect bug in auth.ts',
+      'resume the upload from where it stopped: fix the chunk retry in upload.ts',
+      'make the download resume from where it stopped',
+      'continue from where the parser left off and add CSV support',
+      'Fix the chunk retry in upload.ts first. Then continue from where you left off.',
+      'Fix the password reset flow in auth.ts. Continue from where you left off.',
+      'Add a rate limit to the public API. Please continue from where you left off.',
+      'The quota check in billing.ts is wrong. Continue from where you left off.',
+      'The build crashed on main with a type error. Continue from where you left off.',
+      'Continue from where you left off and make it reset the retry counter',
+      'The app crashed on login. Continue from where you left off.',
+      'The app crashed when I click save. Continue from where you left off.',
+      'Fix the quota reset. Continue from where you left off.'
+    ]) expect(isResumePrompt(p), p).toBe(false);
+  });
+
+  it('judges a resume message in linear time', () => {
+    for (const unit of [' ', 'a ', '<system-reminder>', '\n', 'it ', ', ']) {
+      const text = 'continue from where you left off ' + unit.repeat(Math.ceil(50000 / unit.length));
+      const before = process.cpuUsage();
+      isResumePrompt(text);
+      const used = process.cpuUsage(before);
+      expect((used.user + used.system) / 1000).toBeLessThan(200);
+    }
+  });
+
+  it('sees an answer that comes with an app note in front', () => {
+    const es = [
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'Should I push to main now?' }] } },
+      { type: 'user', message: { content: [{ type: 'text', text: NOTE }, { type: 'text', text: 'no, do not push' }] } }
+    ];
+    expect(pendingQuestion(es)).toBeNull();
+    expect(pendingQuestion([es[0], { type: 'user', message: { content: `${NOTE}\nno, do not push` } }])).toBeNull();
+    expect(pendingQuestion([es[0], { type: 'user', message: { content: NOTE } }])).toBe('Should I push to main now?');
+  });
+});
+
+describe('typed text: tags in a sentence and long blank runs', () => {
+  const asked = '<system-reminder> what does this tag mean? it ends with </system-reminder> right?';
+
+  it('stops a leading note at the next opening tag on its own line', () => {
+    expect(typedText(`${asked}\n<system-reminder>\nnote\n</system-reminder>`)).toBe(asked);
+  });
+
+  it('cuts an appended note from the opening tag that starts its line', () => {
+    expect(typedText('fix it\n<system-reminder>\nmentions <system-reminder> tags\n</system-reminder>')).toBe('fix it');
+  });
+
+  it('tells a typed line about the tag from a note', () => {
+    expect(isSynthetic(asked)).toBe(false);
+    for (const s of [
+      '<system-reminder>\nnote\n</system-reminder>',
+      '<system-reminder>note</system-reminder>',
+      '<system-reminder>cut off note with no end',
+      '<system-reminder>one line note</system-reminder>\ntyped text',
+      '<system-reminder>one</system-reminder> <system-reminder>two</system-reminder>',
+      '<system-reminder>one</system-reminder><system-reminder>two</system-reminder>\ntyped text'
+    ]) expect(isSynthetic(s), s).toBe(true);
+  });
+
+  it('takes linear time on long adversarial input', () => {
+    const open = '<system-reminder>';
+    const units = [' ', 'a ', open, `${open}\n`, '</system-reminder> ', '\n'];
+    for (const unit of units) {
+      const run = unit.repeat(Math.ceil(50000 / unit.length));
+      for (const text of [run, `${open}${run}x`, `${open}\n${run}\n</system-reminder>`, `${open}x</system-reminder>${run}`]) {
+        const before = process.cpuUsage();
+        typedText(text);
+        isSynthetic(text);
+        const used = process.cpuUsage(before);
+        expect((used.user + used.system) / 1000).toBeLessThan(200);
+      }
+    }
+  });
+
+  it('keeps a tag the person wrote inside their own sentence', () => {
+    const asked = '<system-reminder> what does this tag mean? it ends with </system-reminder> right?';
+    expect(typedText(asked)).toBe(asked);
+    const tail = 'what is <system-reminder>x</system-reminder>';
+    expect(typedText(tail)).toBe(tail);
+  });
+
+  it('takes linear time on a long blank run', () => {
+    for (const gap of ['\n', ' ']) {
+      const text = 'a' + gap.repeat(200000) + 'b';
+      const before = process.cpuUsage();
+      expect(typedText(text)).toBe(text);
+      expect(typedText(`${NOTE}\n${text}\n${NOTE}`)).toBe(text);
+      const used = process.cpuUsage(before);
+      expect((used.user + used.system) / 1000).toBeLessThan(500);
+    }
   });
 });
