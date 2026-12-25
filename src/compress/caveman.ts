@@ -1,7 +1,9 @@
 /**
  * Caveman: two tools.
  *  - terseStyle(): the instruction injected at session start so Claude *answers* in fewer tokens.
- *    Output tokens cost ~5x input tokens, so this is where talk-less pays most.
+ *    Output tokens cost ~5x input tokens, so this is where talk-less pays most. The style cuts padding,
+ *    not facts: FACTS_RULE keeps a final (or subagent) report complete, since a report with a missing
+ *    failure or an unchecked claim costs a whole extra turn to find out.
  *  - cavemanCompress(): strips pleasantries from text you paste, never touching code, paths,
  *    URLs, quotes or inline `code`.
  */
@@ -10,21 +12,29 @@ import { estimateTokens } from '../tokens.js';
 
 export type TerseLevel = 'off' | 'lite' | 'full';
 
+/** What the short style must never cost: the facts of a report, and plain wording where a misread is expensive. */
+export const FACTS_RULE = [
+  '- Short means no padding, never fewer facts. A final report, and a subagent\'s report, still says: what changed, what was checked and the result, what failed or was not done, and any risk or choice left to the user.',
+  '- Full plain sentences for warnings, irreversible steps and questions to the user. Text written into files, commits, pull requests and docs is normal prose, not this style.'
+];
+
 export function terseStyle(level: TerseLevel): string {
   if (level === 'off') return '';
   if (level === 'lite') {
     return [
       'Output style (set by grugbrain to save tokens):',
-      '- Be concise. No preamble, no restating the question, no closing summary or "let me know" offers.',
+      '- Be concise. No preamble, no restating the question, no "let me know" offers.',
       '- Prefer bullets and code over paragraphs. Do not narrate routine tool calls.',
-      '- Never shorten code, commands, file paths, error messages or technical detail.'
+      '- Never shorten code, commands, file paths, error messages or technical detail.',
+      ...FACTS_RULE
     ].join('\n');
   }
   return [
     'Output style (set by grugbrain "full" mode): talk like caveman.',
     '- Few words. Drop articles, filler, pleasantries, hedging. Fragments OK. "Bug in auth. Fix: check token expiry."',
-    '- No preamble, no recap, no offers. Answer, then stop.',
-    '- Code, commands, paths, identifiers, numbers and error text stay exact and complete. Caveman talk only in prose.'
+    '- No preamble, no restating the request, no offers. Answer, then stop.',
+    '- Code, commands, paths, identifiers, numbers and error text stay exact and complete. Caveman talk only in prose.',
+    ...FACTS_RULE
   ].join('\n');
 }
 
