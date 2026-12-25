@@ -462,8 +462,9 @@ describe('installer safety', () => {
 });
 
 describe('pricing', () => {
-  it('prices cache reads at 0.1x', () => {
-    expect(costOf('claude-opus-5-5', { cache_read_input_tokens: 1_000_000 })).toBeCloseTo(0.4);
+  it('prices cache reads at the model\'s own share of input', () => {
+    expect(costOf('claude-opus-5-5', { cache_read_input_tokens: 1_000_000 })).toBeCloseTo(0.2); // 0.05x of $4
+    expect(costOf('claude-sonnet-4-6', { cache_read_input_tokens: 1_000_000 })).toBeCloseTo(0.3); // 0.1x of $3
     expect(costOf('claude-sonnet-5-5', { input_tokens: 1_000_000, output_tokens: 1_000_000 })).toBeCloseTo(12);
   });
 });
@@ -3873,7 +3874,7 @@ describe('auto-compact window guard (start floor)', () => {
     expect(n).toContain('~116k');
     expect(n).toContain('~36k');
     expect(n).toContain('$0.92 a compaction'); // 230k units x $4/M
-    expect(n).toContain('$0.03 a reply');
+    expect(n).toContain('$0.02 a reply'); // 80k more context re-read at $0.20 per 1M (Opus 5.5 cache reads are 0.05x of input)
     expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toBeUndefined(); // shown; next at 12
     for (let i = 0; i < 8; i++) compact();
     expect(compactNotice(cfg, sid, 'claude-opus-5-5', Date.now(), figures)).toContain('compacted 12 times');
@@ -4703,8 +4704,12 @@ describe('baggage, ignored plugin switches, model notice', () => {
     expect(modelNotice(cfg, 's1', 'claude-opus-5-5', 150000, Date.now())).toBeUndefined();
     expect(modelNotice(cfg, 's1', 'claude-sonnet-5-5', 150000, Date.now())).toBeUndefined();
     const n = modelNotice(cfg, 's1', 'claude-fable-5-2', 150000, Date.now())!;
-    expect(n).toContain('Fable 5.2: 2.5x Opus 5.5');
-    expect(n).toContain('$0.15 vs $0.06 a reply at 150k');
+    expect(n).toContain('Fable 5.2: new input and output cost 2x Opus 5.5');
+    expect(n).toContain('$8/$40 vs $4/$20 per 1M tokens');
+    expect(n).toContain('re-reading the cached chat costs the same');
+    const old = modelNotice(cfg, 's-old', 'claude-fable-5', 150000, Date.now())!; // $10/$50, cache reads at 0.1x = $1 vs $0.20
+    expect(old).toContain('new input and output cost 2.5x Opus 5.5');
+    expect(old).toContain('re-reading the cached chat costs 5x');
     expect(modelNotice(cfg, 's1', 'claude-fable-5-2', 150000, Date.now())).toBeUndefined(); // once
     expect(modelNotice({ ...cfg, modelAlert: { enabled: false } }, 's2', 'claude-fable-5-2', 150000, Date.now())).toBeUndefined();
 
