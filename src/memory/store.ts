@@ -76,7 +76,7 @@ export type BufferEvent =
   | { t: 'factscan'; ts: number; offset: number; failed: string[] }
   | { t: 'recall'; ts: number; keys: string[]; tokens: number; files?: string[] }
   | { t: 'scored'; ts: number }
-  | { t: 'nudge'; ts: number; k: 'batch' | 'proof' | 'model' | 'compact' }
+  | { t: 'nudge'; ts: number; k: 'batch' | 'proof' | 'model' | 'compact' | 'verify' }
   | { t: 'end'; ts: number; reason?: string };
 
 const DAY = 86400000;
@@ -168,12 +168,14 @@ function sessionFile(id: string): string {
   return path.join(paths.sessions(), `${id.replace(/[^\w.-]/g, '_')}.jsonl`);
 }
 
-export function appendBuffer(sessionId: string, ev: BufferEvent): void {
+/** False when the event could not be written (the hook goes on either way). */
+export function appendBuffer(sessionId: string, ev: BufferEvent): boolean {
   try {
     ensureDir(paths.sessions());
     fs.appendFileSync(sessionFile(sessionId), JSON.stringify(ev) + '\n', 'utf8');
+    return true;
   } catch {
-    /* never break the hook */
+    return false; // never break the hook
   }
 }
 

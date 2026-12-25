@@ -170,7 +170,13 @@ export async function verifyAtStop(cfg: GrugConfig, sid: string, cwd: string, no
   if (!files.length) return { block: false };
   const sig = signature(files);
   const turn = events.slice(turnStart(events) + 1).filter((e): e is Extract<BufferEvent, { t: 'verify' }> => e.t === 'verify');
-  const stillRed = (c: string | null): VerifyResult => (c ? { block: false, notice: `grugbrain: \`${c}\` still fails after this turn's edits` } : { block: false });
+  // Told once per turn: a turn can stop many times, and the same line each time is noise.
+  const told = events.slice(turnStart(events) + 1).some((e) => e.t === 'nudge' && e.k === 'verify');
+  const stillRed = (c: string | null): VerifyResult => {
+    if (!c || told) return { block: false };
+    appendBuffer(sid, { t: 'nudge', ts: now, k: 'verify' });
+    return { block: false, notice: `grugbrain: \`${c}\` still fails after this turn's edits` };
+  };
   const lastRed = turn[turn.length - 1]?.ok === false;
   // These exact edits were already checked.
   if (turn.some((v) => v.sig === sig)) return lastRed ? stillRed(detectCheck(cwd, q.verifyCommand)) : { block: false };

@@ -281,3 +281,17 @@ describe('library entry and README', () => {
     expect(readme).not.toMatch(/2\.2\.0|0\.45 s|redraws every 2 s|\n--- \| --- \|/);
   });
 });
+
+describe('narrow terminal', () => {
+  useSandbox();
+
+  it('cuts every printed line to a 40-column terminal', async () => {
+    const { renderOnce, frame } = await import('../src/tui/dashboard.js');
+    const { visibleWidth } = await import('../src/tui/visual.js');
+    for (const tab of [0, 1, 2, 3, 4]) {
+      const st = { tab, proxyUp: null } as any;
+      for (const out of [renderOnce(st, 40, 45), frame(st, 40, 20)])
+        for (const l of out.split('\n')) expect(visibleWidth(l), l).toBeLessThanOrEqual(40);
+    }
+  });
+});

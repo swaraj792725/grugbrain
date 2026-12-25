@@ -7,7 +7,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { loadConfig, paths } from './config.js';
+import { loadConfig, paths, readJson } from './config.js';
 import { terseStyle } from './compress/caveman.js';
 import { trimToolOutput } from './compress/trim.js';
 import { summarizeTestOutput } from './compress/testsum.js';
@@ -74,6 +74,9 @@ type HookOutput = Record<string, any> | null;
 const TEXT_READ_SKIP = /\.(png|jpe?g|gif|webp|pdf|ipynb|svg|ico|bmp|tiff?)$/i;
 /** The Read tool returns at most about this much per call, so a skipped read never saved more. */
 const MAX_READ_TOKENS = 25_000;
+const BAND_ALIVE_MS = 12 * 3600 * 1000;
+/** Files are never read just to estimate their size past this. */
+const MAX_SIZING_BYTES = 2 * 1024 * 1024;
 
 export async function runHook(event: string, input: HookInput): Promise<HookOutput> {
   // A/B switch used by `grug bench` (and handy for debugging): hooks become no-ops.
@@ -329,10 +332,11 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
         }
         const fresh = lastRead && now - lastRead.ts < cfg.rereadGuard.windowMinutes * 60000;
         if (lastRead && fresh && !invalidated && !skipped && lastRead.mtime === st.mtimeMs && lastRead.size === st.size) {
-          appendBuffer(sid, { t: 'skip', ts: now, key });
+          // The promise below holds only if the ask is on record; an unwritable buffer would deny every repeat.
+          if (!appendBuffer(sid, { t: 'skip', ts: now, key })) return null;
           // A ranged repeat would only have cost its range.
           let chars = Math.min(st.size, 200_000);
-          if (ti.offset !== undefined || ti.limit !== undefined) {
+          if ((ti.offset !== undefined || ti.limit !== undefined) && st.size <= MAX_SIZING_BYTES) {
             try {
               const from = Math.max(0, (Number(ti.offset) || 1) - 1);
               chars = fs.readFileSync(file, 'utf8').split('\n').slice(from, from + (Number(ti.limit) || 2000)).join('\n').length;
@@ -340,7 +344,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
               /* keep the file size */
             }
           }
-          const est = Math.min(estimateTokens('x'.repeat(chars)), MAX_READ_TOKENS);
+          const est = Math.min(Math.ceil(chars / 4), MAX_READ_TOKENS);
           recordActivity({ kind: 'reread', msg: `Skipped unchanged re-read of ${path.basename(file)}`, tokens: est, project: path.basename(cwd) });
           const mins = Math.max(1, Math.round((now - lastRead.ts) / 60000));
           return {
@@ -364,6 +368,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       let wouldRead = size;
       let totalLines = 0;
       try {
+        if (size > MAX_SIZING_BYTES) throw new Error('too big to read just for sizing');
         const text = fs.readFileSync(file, 'utf8');
         const lines = text.split('\n');
         totalLines = lines.length;
@@ -371,7 +376,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       } catch {
         /* keep size */
       }
-      const est = estimateTokens('x'.repeat(Math.min(wouldRead, 2_000_000)));
+      const est = Math.ceil(Math.min(wouldRead, MAX_SIZING_BYTES) / 4);
       // Denied every time, credited once per file while the context holds: a retry saves nothing new.
       const guardKey = `guard|${path.resolve(file)}`;
       let credited = false;
@@ -402,7 +407,9 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       const useKind = tool === 'Read' ? 'read' : tool === 'Grep' ? 'grep' : tool === 'Glob' ? 'glob' : /^mcp__grugbrain__/.test(tool) ? 'grug' : null;
       if (useKind) appendBuffer(sid, { t: 'use', ts: now, k: useKind });
       // A browser, simulator or test tool is how UI work gets checked: it counts as proof at Stop.
-      if (tool.startsWith('mcp__') && !/^mcp__(grugbrain__|plugin_grugbrain)/.test(tool) && /browser|chrome|simulator|preview|playwright|computer|test/i.test(tool))
+      // Only the server's name says so: any tool can have "test" or "preview" in its own.
+      const server = /^mcp__(.*?)__/.exec(tool)?.[1];
+      if (server && !/^(grugbrain$|plugin_grugbrain)/.test(server) && /browser|chrome|simulator|playwright|puppeteer|computer|preview|devtools/i.test(server))
         appendBuffer(sid, { t: 'check', ts: now, tool });
       if (ti.file_path && /^(Read|Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) {
         appendBuffer(sid, { t: 'file', ts: now, path: ti.file_path, op: tool === 'Read' ? 'read' : 'edit', ...(tool === 'Read' && (ti.offset !== undefined || ti.limit !== undefined) ? { ranged: true } : {}) });
@@ -947,8 +954,13 @@ export function lastAssistantText(file?: string): string {
 }
 
 /** The desktop app hides hook systemMessages and grug-live's band shows the figures: no need to compute the summary. */
-function bandShown(): boolean {
-  return process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' && fs.existsSync(path.join(paths.home(), 'plugins', 'grug-live'));
+function bandShown(now = Date.now()): boolean {
+  if (process.env.CLAUDE_CODE_ENTRYPOINT !== 'claude-desktop' || !fs.existsSync(path.join(paths.home(), 'plugins', 'grug-live'))) return false;
+  // The folder can be there while the app never loads it: then the summary is all the user sees. Ask for a recent ping.
+  const hb = readJson<any>(path.join(paths.home(), 'live-heartbeat.json'));
+  if (!hb.ok || !hb.value) return false;
+  const last = Math.max(...['sessionAt', 'renderAt', 'bandAt'].map((k) => Number(hb.value[k]) || 0));
+  return now - last < BAND_ALIVE_MS;
 }
 
 function cliPath(): string {

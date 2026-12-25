@@ -111,7 +111,7 @@ export function mediaPreTool(cfg: GrugConfig, input: MediaInput, sid: string, cw
       if (last < 0) return null;
       const shot = ev[last] as Extract<BufferEvent, { t: 'shot' }>;
       const after = ev.slice(last + 1);
-      const changed = after.some((e) => (e.t === 'file' && e.op === 'edit') || e.t === 'cmd' || e.t === 'prompt' || (e.t === 'mcp' && !e.ro));
+      const changed = after.some((e) => (e.t === 'file' && e.op === 'edit') || e.t === 'cmd' || e.t === 'prompt' || e.t === 'turn' || (e.t === 'mcp' && !e.ro));
       const asked = after.some((e) => e.t === 'skip' && e.key === 'shot|' + key);
       if (changed || asked || now - shot.ts > SCREENSHOT_TTL_MS) return null;
       appendBuffer(sid, { t: 'skip', ts: now, key: 'shot|' + key });

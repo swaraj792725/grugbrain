@@ -72,6 +72,12 @@ describe('hook fixes', () => {
     const without: any = await prompt('a1', 'please add a button to the settings page');
     expect(without?.systemMessage).toBeTruthy();
     fs.mkdirSync(path.join(sb.dir(), '.grug', 'plugins', 'grug-live'), { recursive: true });
+    // the folder alone is no band: the plugin must have pinged lately
+    expect(((await prompt('a0', 'please add a button to the settings page')) as any)?.systemMessage).toBeTruthy();
+    const heartbeat = path.join(sb.dir(), '.grug', 'live-heartbeat.json');
+    fs.writeFileSync(heartbeat, JSON.stringify({ sessionAt: Date.now() - 13 * 3600 * 1000 }));
+    expect(((await prompt('a00', 'please add a button to the settings page')) as any)?.systemMessage).toBeTruthy();
+    fs.writeFileSync(heartbeat, JSON.stringify({ sessionAt: 1, bandAt: Date.now() }));
     const withBand: any = await prompt('a2', 'please add a button to the settings page');
     expect(withBand?.systemMessage).toBeUndefined();
     const start: any = await runHook('session-start', { session_id: 'a3', cwd: project(), source: 'startup' });
@@ -183,7 +189,11 @@ describe('hook fixes', () => {
   it('counts a browser or test tool as a check, never a grug tool', async () => {
     const reply = [{ type: 'text', text: 'ok' }];
     for (const tool of ['mcp__Claude_Browser__computer', 'mcp__grugbrain__history', 'mcp__plugin_grugbrain_grugbrain__recall', 'mcp__dailybuz__list_records']) await post(tool, { tool_response: reply });
-    expect(readBuffer('p').flatMap((e) => (e.t === 'check' ? [e.tool] : []))).toEqual(['mcp__Claude_Browser__computer']);
+    // a "test" or "preview" in a tool's own name is no check: only the server counts
+    for (const tool of ['mcp__dailybuz__studio_room_map_starter', 'mcp__someserver__run_tests', 'mcp__plugin_small-business_shopify__theme_screenshot']) await post(tool, { tool_response: reply });
+    const checks = ['mcp__Claude_Browser__computer', 'mcp__claude-in-chrome__navigate', 'mcp__Claude_Code_iOS_Simulator__control', 'mcp__computer-use__screenshot'];
+    for (const tool of checks.slice(1)) await post(tool, { tool_response: reply });
+    expect(readBuffer('p').flatMap((e) => (e.t === 'check' ? [e.tool] : []))).toEqual(checks);
   });
 
   it('tells the user a check is still red when Claude is not sent back', async () => {

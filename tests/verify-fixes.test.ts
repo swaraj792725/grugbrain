@@ -30,13 +30,17 @@ describe('verify and proof fixes', () => {
     prompt('n');
     edit('n', cwd);
     expect((await check('n', cwd)).block).toBe(true);
-    const sameEdits = await check('n', cwd);
-    expect(sameEdits).toEqual({ block: false, notice: "grugbrain: `npm test --silent` still fails after this turn's edits" });
-    change(cwd);
-    const seen = await check('n', cwd);
-    expect(seen).toEqual(sameEdits);
-    change(cwd);
-    expect(await check('n', cwd)).toEqual(sameEdits); // max rounds
+    const still = { block: false, notice: "grugbrain: `npm test --silent` still fails after this turn's edits" };
+    expect(await check('n', cwd)).toEqual(still); // same edits
+    expect(await check('n', cwd)).toEqual({ block: false }); // told once per turn
+    // each other non-blocking red path still tells the next turn
+    const next = () => (prompt('n'), edit('n', cwd), change(cwd));
+    next();
+    expect(await check('n', cwd)).toEqual(still); // same failure as before
+    next();
+    const none = defaultConfig();
+    none.quality.verifyMaxRounds = 0;
+    expect(await check('n', cwd, red, Date.now(), none)).toEqual(still); // max rounds
   });
 
   it('gates-4: an environment error is not a failure; detectCheck avoids bare python', async () => {

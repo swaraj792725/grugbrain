@@ -619,7 +619,8 @@ function screen(st: State, width: number, height: number): { head: string[]; bod
   else if (st.tab === 3) body = memory(st, w);
   else body = adviceView(st, w);
   const footer = dim('  1-5/←→ switch · ↑↓ scroll · g open memory graph · r refresh · q quit');
-  const fit = (lines: string[]) => lines.map((l) => clip(l, w));
+  // Laid out for 60+ columns, but a narrower terminal wraps longer lines and the frame scrolls.
+  const fit = (lines: string[]) => lines.map((l) => clip(l, Math.max(1, Math.min(w, width))));
   return { head: fit(header(st, w)), body: fit(body), foot: fit(['', footer]) };
 }
 

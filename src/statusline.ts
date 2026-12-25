@@ -299,6 +299,16 @@ export function statusLineShown(cfg: ReturnType<typeof loadConfig> = loadConfig(
   return process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' && cfg.statusLine.enabled;
 }
 
+/** A check result older than this is news no longer. */
+const RED_CHECK_MS = 120_000;
+
+/** The newest check activity of this project says it is still red (verify.ts and hooks.ts word these). */
+function checkStillRed(now: number): boolean {
+  const project = path.basename(process.cwd());
+  const last = readActivity(200).filter((a) => a.kind === 'verify' && a.project === project && !a.tag).pop();
+  return !!last && now - last.ts < RED_CHECK_MS && /still fails|failed after edits|fails the same way|already failing/.test(last.msg);
+}
+
 /** Machine-readable status for the grug-live app plugin (same numbers as the status line). */
 /** `from`: the act the band showed last (the plugin passes it), so a change between awake and asleep plays once.
  *  `start`: a new session; the latest transcript is the previous chat's, so no context or cache alerts, and grug sleeps
@@ -308,7 +318,7 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
   if (statusLineShown(cfg)) return { tokens: 0, limit: 0, idleMs: 0, alerts: [], quiet: true };
   const saved = cachedSaved(now);
   if (start) {
-    const grug = grugScene({ alerts: [], idleMs: Infinity, savedPct: saved?.pct, netUsd: saved?.netUsd, from: 'sleep' });
+    const grug = grugScene({ alerts: [], idleMs: Infinity, savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, from: 'sleep' });
     return { savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, tokens: 0, limit: alertLimit(cfg), idleMs: 0, alerts: [], grug };
   }
   const cs = contextSize(transcriptPath);
@@ -318,7 +328,9 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
   if (cs.tokens >= limit) alerts.push(`context is ${k(cs.tokens)}: /clear soon (grug restores a handoff)`);
   if (idleMs > (cs.oneHourCache ? 3600000 : 300000) && cs.tokens > 0) alerts.push('cache expired while idle: next reply re-reads the context at full price');
   const last = lastAction(now);
-  const grug = grugScene({ kind: last?.kind, alerts, busy, idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd, from });
+  const grug = grugScene({ kind: last?.kind, alerts, busy, idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated, from });
+  // After the scene too: its alarm line is about the chat's size, not the project's check.
+  if (checkStillRed(now)) alerts.push('check still fails after the last edits');
   // After the scene: a one-off notice is toasted (alerts[0] changed), not acted out.
   const note = transcriptPath
     ? modelNotice(cfg, sidOf(transcriptPath), cs.model, cs.tokens, now) || compactNotice(cfg, sidOf(transcriptPath), cs.model, now, compactFigures())

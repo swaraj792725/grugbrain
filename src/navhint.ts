@@ -105,7 +105,8 @@ export function navPreTool(cfg: GrugConfig, input: NavInput, sid: string, cwd: s
     }
     const sk = skeletonize(code, file);
     if (sk.language === 'unknown' || sk.originalTokens < 2500 || sk.skeletonTokens > sk.originalTokens * 0.45) return null;
-    appendBuffer(sid, { t: 'nav', ts: now, key, files: [path.relative(path.resolve(cwd), abs)] });
+    // "Repeat goes through" holds only if the ask is on record; an unwritable buffer would deny every repeat.
+    if (!appendBuffer(sid, { t: 'nav', ts: now, key, files: [path.relative(path.resolve(cwd), abs)] })) return null;
     recordActivity({ kind: 'nav', msg: `Asked for a ranged read before a full read of ${path.basename(file)} (~${sk.originalTokens} tok)`, project: proj });
     return {
       hookSpecificOutput: {

@@ -700,7 +700,7 @@ export function loadHandoff(project: string): Handoff | null {
 function sessionState(h: Handoff, now: number): 'ended' | 'live' | 'quiet' {
   const buf = readBuffer(h.sessionId);
   const lastOf = (t: string) => buf.map((e) => e.t as string).lastIndexOf(t);
-  if (lastOf('end') > Math.max(lastOf('prompt'), lastOf('start'))) return 'ended';
+  if (lastOf('end') > Math.max(lastOf('prompt'), lastOf('turn'), lastOf('start'))) return 'ended';
   if (/clear|end/i.test(h.reason || '')) return 'ended';
   if (h.reason === 'pre-compact' && now - h.ts < COMPACTING_MS) return 'live';
   return buf.some((e) => now - e.ts < LIVE_MS) ? 'live' : 'quiet';

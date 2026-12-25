@@ -576,7 +576,7 @@ async function main() {
     case 'discover': {
       // Where tool output tokens go: biggest command groups first, with what grug already shortened.
       const { discover } = await import('./discover.js');
-      const days = Math.max(1, Number(flagValue('--days')) || 7);
+      const days = Math.max(1, Number(flagValue('days')) || 7);
       const r = discover({ days });
       const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
       console.log(`🪨 tool output in the last ${days} day(s): ~${k(r.totalTokens)} tokens from ${r.transcripts} transcript(s) (estimate: characters / 3.6)`);
@@ -620,7 +620,7 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
           console.log(r.ok ? `✅ turned back on: ${r.restored.join(', ') || 'none'}. ${r.message}` : `❌ ${r.message}`);
           break;
         }
-        const days = Math.max(7, Number(flagValue('--days')) || 30);
+        const days = Math.max(7, Number(flagValue('days')) || 30);
         const plan = planPlugins({ days, minObservedDays: flags.has('--include-new') ? 0 : 7 });
         const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
         console.log(`🪨 plugins: ${plan.plugins.length} installed (${plan.transcripts} transcripts, ${plan.observedDays} day(s) of history, uses counted over ${days} days)`);
@@ -659,7 +659,7 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
         console.log(r.ok ? `✅ ${r.restored} skill(s) listed in full again. ${r.message}` : `❌ ${r.message}`);
         break;
       }
-      const days = Math.max(7, Number(flagValue('--days')) || 30);
+      const days = Math.max(7, Number(flagValue('days')) || 30);
       const plan = planSlim({ days, minObservedDays: flags.has('--include-new') ? 0 : 7 });
       const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
       console.log(`🪨 skill listing: ${plan.listed} skills, ~${k(Math.round(plan.listingChars / 4))} tokens sent with every reply (${plan.transcripts} transcripts, ${plan.observedDays} day(s) of history)`);
@@ -816,8 +816,16 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
     case 'bench': {
       const { runBench, formatBench, TASKS } = await import('./bench.js');
       const model = flagValue('model') || 'sonnet';
-      const runs = Number(flagValue('runs') || 1);
-      const ids = (flagValue('tasks') || '').split(',').filter(Boolean);
+      // A bad value fails here, before the preview quotes a session count for it.
+      const given = (name: string) => flagValue(name) ?? (flags.has(`--${name}`) ? '' : undefined);
+      const rawRuns = given('runs') ?? '1';
+      if (!/^[1-9]\d*$/.test(rawRuns)) throw new Error(`--runs wants a positive whole number, got "${rawRuns}"`);
+      const runs = Number(rawRuns);
+      const rawTasks = given('tasks');
+      const ids = (rawTasks || '').split(',').filter(Boolean);
+      const unknown = ids.filter((id) => !TASKS.some((t) => t.id === id));
+      if (unknown.length || (rawTasks !== undefined && !ids.length))
+        throw new Error(`--tasks wants task ids (${TASKS.map((t) => t.id).join(', ')}), got "${unknown.join(', ') || rawTasks}"`);
       const compare = flagValue('compare') || undefined;
       if (compare) {
         // Check the overrides before spending usage: GRUG_SET ignores bad ones silently.
