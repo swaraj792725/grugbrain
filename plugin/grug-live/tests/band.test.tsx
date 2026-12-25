@@ -46,11 +46,13 @@ test('desktop: the band above the prompt is only grug\'s stage; the footer holds
   expect(svg?.props.alt).toBe('GRUG SMASH NOISY OUTPUT')
   expect(svg?.props.isInteractive).toBe(true)
   expect(svg?.props.height).toBe(48)
-  const box = await ui.find({ type: 'Box' })
+  // the engine may wrap the band in a Box of its own (2.1.353 does): take the one with the bleed
+  const box = (await ui.findAll({ type: 'Box' })).find((b: any) => b.props.marginX !== undefined)
   expect(box?.props.marginX).toBe(-1)
   expect(box?.props.marginY).toBe(-2.5)
   expect(svg?.props.width).toBe(125 * 8)
-  expect(await ui.find({ text: /SMASH|saved|engine/ })).toBeUndefined()
+  // grug draws no words above the prompt (the engine's own row may sit beside the band since 2.1.353)
+  expect(await ui.find({ text: /SMASH|saved/ })).toBeUndefined()
 })
 
 test('a survey keeps the band; the terminal draws no stage', async ($, on) => {

@@ -12,9 +12,9 @@ import { ensureDir, loadConfig, paths } from './config.js';
 import { coldCacheCost, contextSize, costPerReply } from './handoff.js';
 import { computeSavings } from './savings.js';
 import { readActivity } from './stats.js';
-import { effectiveWindow } from './floor.js';
+import { compactFigures, effectiveWindow } from './floor.js';
 import { GRUG_FACE, grugScene, type GrugScene } from './grugart.js';
-import { modelNotice, sidOf } from './modelnotice.js';
+import { compactNotice, modelNotice, sidOf } from './modelnotice.js';
 
 /** Context size at which the line turns to a /clear hint: 80% of the window grug applies. */
 const alertLimit = (cfg: ReturnType<typeof loadConfig>) => {
@@ -309,7 +309,9 @@ export function appStatus(transcriptPath: string | undefined, now = Date.now(), 
   const last = lastAction(now);
   const grug = grugScene({ kind: last?.kind, alerts, busy, idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd, from });
   // After the scene: a one-off notice is toasted (alerts[0] changed), not acted out.
-  const note = transcriptPath ? modelNotice(cfg, sidOf(transcriptPath), cs.model, cs.tokens, now) : undefined;
+  const note = transcriptPath
+    ? modelNotice(cfg, sidOf(transcriptPath), cs.model, cs.tokens, now) || compactNotice(cfg, sidOf(transcriptPath), cs.model, now, compactFigures())
+    : undefined;
   if (note) alerts.unshift(note);
   return { savedPct: saved?.pct, netUsd: saved?.netUsd, tokens: cs.tokens, limit, idleMs, recent: last?.msg, alerts, grug };
 }

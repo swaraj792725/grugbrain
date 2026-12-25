@@ -7,7 +7,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ensureDir, writeFileAtomic } from '../config.js';
-import { adjacency, MemNode, MemoryDB, neighbors, projectName, score } from './store.js';
+import { adjacency, MemNode, MemoryDB, neighbors, projectName } from './store.js';
 
 const GEN = 'generator: grugbrain';
 
@@ -37,7 +37,8 @@ function folderOf(n: MemNode): string {
   return { project: '', session: 'sessions', file: 'files', topic: 'topics', note: 'notes', digest: 'digests' }[n.type];
 }
 
-export function exportVault(db: MemoryDB, vaultDir: string, halfLife: number): { written: number; removed: number; dir: string } {
+// No decaying score in the front matter: it changed every run, so all ~21k notes were rewritten each time (5.5 s, 2026-12-21).
+export function exportVault(db: MemoryDB, vaultDir: string, _halfLife?: number): { written: number; removed: number; dir: string } {
   const root = path.join(vaultDir, 'grugbrain');
   ensureDir(root);
   const written = new Set<string>();
@@ -69,7 +70,6 @@ export function exportVault(db: MemoryDB, vaultDir: string, halfLife: number): {
       `type: ${n.type}`,
       `project: ${projectName(n.project)}`,
       `updated: ${new Date(n.updated).toISOString()}`,
-      `score: ${score(n, halfLife) === Infinity ? 'root' : score(n, halfLife).toFixed(2)}`,
       `tags: [grugbrain, ${n.type}]`,
       '---'
     ].join('\n');

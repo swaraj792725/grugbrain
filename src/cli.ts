@@ -242,7 +242,7 @@ async function main() {
           const now = applied || eff.window;
           const perWeek = ((usd(now) - usd(target)) * am.replies * 7) / am.days;
           console.log(
-            `   context after compaction ~${k(am.base)}, +${(am.growth / 1000).toFixed(1)}k per reply, one compaction ≈ $${(am.compactUnits * am.inputUsd).toFixed(2)}, cheapest window ~${k(am.best)} (${am.compactions} compactions, ${am.replies} replies in ${Math.round(am.days)} days)`
+            `   context after compaction ~${k(am.base)}${am.fresh ? ` (a new chat starts at ~${k(am.fresh)})` : ''}, +${(am.growth / 1000).toFixed(1)}k per reply, one compaction ≈ $${(am.compactUnits * am.inputUsd).toFixed(2)}, cheapest window ~${k(am.best)} (${am.compactions} compactions, ${am.replies} replies in ${Math.round(am.days)} days)`
           );
           if (!cfg.autoCompact.auto && Math.abs(target - now) >= 20000)
             console.log(
@@ -460,6 +460,16 @@ async function main() {
       process.exit(0);
     }
 
+    case 'app-slim': {
+      try {
+        const { appSlim } = await import('./appslim.js');
+        process.stdout.write(JSON.stringify(appSlim()));
+      } catch {
+        process.stdout.write('{"plugins":[],"skills":[]}');
+      }
+      process.exit(0);
+    }
+
     case 'app-status': {
       try {
         const { appStatus } = await import('./statusline.js');
@@ -475,7 +485,7 @@ async function main() {
 
     case 'maintain': {
       // --daemon: started by the daemon in its own process (so the proxy never waits on it); skips sessions still active.
-      const r = maintain(flags.has('--daemon') ? { quietMs: 10 * 60 * 1000 } : {});
+      const r = maintain({ ...(flags.has('--daemon') ? { quietMs: 10 * 60 * 1000 } : {}), force: flags.has('--force') });
       if (!r) console.log('memory busy (another maintenance is running)');
       else if (!process.env.GRUG_QUIET)
         console.log(`memory: +${r.ingested} sessions · folded ${r.folded} · merged ${r.merged} · pruned ${r.pruned} · ${r.nodes} nodes\ngraph: ${r.graph}\nvault: ${r.vaultDir}`);

@@ -41,11 +41,15 @@ export interface MemoryDB {
   version: 1;
   nodes: Record<string, MemNode>;
   edges: Record<string, MemEdge>;
+  /** Session id -> the buffer's mtime when it was last read. Kept apart from the nodes: consolidate prunes old session nodes,
+   * and judging "already read" by the node made every run re-read thousands of sessions (2026-12-21). */
+  ingested?: Record<string, number>;
 }
 
 export type BufferEvent =
   | { t: 'start'; ts: number; cwd: string; source?: string }
   | { t: 'prompt'; ts: number; text: string }
+  | { t: 'turn'; ts: number } // a turn the app started itself (task notice, other session, CI event): no prompt text kept
   | { t: 'file'; ts: number; path: string; op: 'read' | 'edit'; ranged?: boolean }
   | { t: 'cmd'; ts: number; cmd: string }
   | { t: 'assistant'; ts: number; text: string }
@@ -57,6 +61,7 @@ export type BufferEvent =
   | { t: 'idle'; ts: number; since: number }
   | { t: 'shot'; ts: number; key: string; tokens: number }
   | { t: 'mcp'; ts: number; name: string; ro: boolean }
+  | { t: 'check'; ts: number; tool: string } // a non-Bash check ran (browser, simulator, preview, test tool)
   | { t: 'img'; ts: number; tokens: number; src: string }
   | { t: 'guided'; ts: number }
   | { t: 'use'; ts: number; k: 'grug' | 'read' | 'grep' | 'glob' }
@@ -70,7 +75,7 @@ export type BufferEvent =
   | { t: 'factscan'; ts: number; offset: number; failed: string[] }
   | { t: 'recall'; ts: number; keys: string[]; tokens: number; files?: string[] }
   | { t: 'scored'; ts: number }
-  | { t: 'nudge'; ts: number; k: 'batch' | 'proof' | 'model' }
+  | { t: 'nudge'; ts: number; k: 'batch' | 'proof' | 'model' | 'compact' }
   | { t: 'end'; ts: number; reason?: string };
 
 const DAY = 86400000;
@@ -297,7 +302,27 @@ export function addNote(db: MemoryDB, project: string, text: string, ts = Date.n
   return node;
 }
 
-export function ingestSession(db: MemoryDB, sessionId: string, events = readBuffer(sessionId)): MemNode | null {
+export interface IngestOpts {
+  /** Session node id -> its edge keys, built once per run (scanning all edges per session made a catch-up O(sessions x edges)). */
+  edgesOf?: Map<string, string[]>;
+  /** Projects whose file/topic touches need recomputing; when given, the caller recomputes once for all of them. */
+  touched?: Set<string>;
+}
+
+/** Session node id -> keys of its edges, in one pass. */
+export function sessionEdgeIndex(db: MemoryDB): Map<string, string[]> {
+  const m = new Map<string, string[]>();
+  for (const [k, e] of Object.entries(db.edges))
+    for (const x of [e.a, e.b])
+      if (x.startsWith('session:')) {
+        let l = m.get(x);
+        if (!l) m.set(x, (l = []));
+        l.push(k);
+      }
+  return m;
+}
+
+export function ingestSession(db: MemoryDB, sessionId: string, events = readBuffer(sessionId), opts: IngestOpts = {}): MemNode | null {
   const start = events.find((e) => e.t === 'start') as Extract<BufferEvent, { t: 'start' }> | undefined;
   const cwd = start?.cwd;
   if (!cwd) return null;
@@ -315,7 +340,8 @@ export function ingestSession(db: MemoryDB, sessionId: string, events = readBuff
 
   const sid = `session:${sessionId}`;
   // Idempotent: drop this session's old edges before relinking.
-  for (const [k, e] of Object.entries(db.edges)) if (e.a === sid || e.b === sid) delete db.edges[k];
+  if (opts.edgesOf) for (const k of opts.edgesOf.get(sid) || []) delete db.edges[k];
+  else for (const [k, e] of Object.entries(db.edges)) if (e.a === sid || e.b === sid) delete db.edges[k];
   const label = oneLine(prompts[0]?.text || `worked on ${fileEvs[0]?.path}`, 70);
   const session = upsert(
     db,
@@ -380,7 +406,8 @@ export function ingestSession(db: MemoryDB, sessionId: string, events = readBuff
         if (f?.text) addNote(db, project, String(f.text).slice(0, 400), f.ts || ev.ts, { from: sid, kind: f.kind, ...(isStandingRule(f) ? { pinned: true, auto: true } : {}) });
   capAutoPins(db, project);
 
-  recomputeTouches(db, project);
+  if (opts.touched) opts.touched.add(project);
+  else recomputeTouches(db, new Set([project]));
   session.data.ingestedAt = Date.now();
   return session;
 }
@@ -400,23 +427,25 @@ export function capAutoPins(db: MemoryDB, project: string): void {
   for (const n of auto.slice(MAX_AUTO_PINS)) n.data = { ...n.data, pinned: false, auto: false };
 }
 
-/** touches for files/topics are derived from edges, so re-ingesting never double counts. */
-function recomputeTouches(db: MemoryDB, project: string) {
-  // One pass over the edges (a neighbors() call per node made this O(nodes x edges): 18 s on a 2.4k-node memory).
+/** touches for files/topics are derived from edges, so re-ingesting never double counts. No `projects` = all. */
+function recomputeTouches(db: MemoryDB, projects?: Set<string>) {
+  // One pass over the edges for every project at once: once per project (267 of them) cost 5.5 s a run (2026-12-21);
+  // a neighbors() call per node was O(nodes x edges) before that.
+  const want = (n: MemNode) => (n.type === 'file' || n.type === 'topic') && (!projects || projects.has(n.project));
   const deg = new Map<string, number>();
   const last = new Map<string, number>();
   for (const e of Object.values(db.edges)) {
     for (const [x, y] of [[e.a, e.b], [e.b, e.a]]) {
       const n = db.nodes[x];
       const o = db.nodes[y];
-      if (!n || !o || n.project !== project || (n.type !== 'file' && n.type !== 'topic')) continue;
+      if (!n || !o || !want(n)) continue;
       if (o.type === 'session' || o.type === 'digest' || o.type === 'note') deg.set(x, (deg.get(x) || 0) + e.w);
       // last time any linked session touched it
       if (o.type === 'session') last.set(x, Math.max(last.get(x) || 0, o.updated));
     }
   }
   for (const n of Object.values(db.nodes)) {
-    if (n.project === project && (n.type === 'file' || n.type === 'topic')) {
+    if (want(n)) {
       n.touches = deg.get(n.id) || 0;
       n.updated = Math.max(n.updated, last.get(n.id) || 0);
     }
@@ -432,22 +461,50 @@ export interface ConsolidateReport {
   nodes: number;
 }
 
-export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.now()): ConsolidateReport {
+export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.now(), dropProject?: (path: string) => boolean): ConsolidateReport {
   const rep: ConsolidateReport = { folded: 0, merged: 0, pruned: 0, nodes: 0 };
-  const projects = new Set(Object.values(db.nodes).map((n) => n.project));
+  // Nodes grouped once: walking all ~28k nodes several times per project (267 projects) cost 7.7 s a run (2026-12-21).
+  const byProject = new Map<string, MemNode[]>();
+  for (const n of Object.values(db.nodes)) {
+    let l = byProject.get(n.project);
+    if (!l) byProject.set(n.project, (l = []));
+    l.push(n);
+  }
+  const live = (project: string) => (byProject.get(project) || []).filter((n) => db.nodes[n.id] === n);
 
-  for (const project of projects) {
+  // 0. Projects that are throwaway folders (a script's temp dir): nothing there is worth remembering.
+  if (dropProject)
+    for (const [project, list] of byProject) {
+      const p = list.find((n) => n.type === 'project');
+      if (!p || !dropProject(String(p.data?.path || ''))) continue;
+      for (const n of list) {
+        if (n.type === 'session')
+          try {
+            fs.unlinkSync(sessionFile(n.id.slice('session:'.length)));
+          } catch {
+            /* already gone */
+          }
+        removeNode(db, n.id);
+        rep.pruned++;
+      }
+      byProject.delete(project);
+    }
+
+  for (const project of byProject.keys()) {
     // 1. Fold old sessions into monthly digests.
-    for (const s of Object.values(db.nodes)) {
-      if (s.type !== 'session' || s.project !== project) continue;
+    let adj: Adjacency | undefined;
+    for (const s of live(project)) {
+      if (s.type !== 'session') continue;
       if (now - s.updated < cfg.foldAfterDays * DAY) continue;
       const month = new Date(s.data?.started || s.updated).toISOString().slice(0, 7);
       const did = `digest:${project}:${month}`;
+      const isNew = !db.nodes[did];
       const d = upsert(
         db,
         { id: did, type: 'digest', label: `${projectName(project)} ${month}`, project, data: { sessions: 0, prompts: 0, highlights: [] } },
         s.updated
       );
+      if (isNew) byProject.get(project)!.push(d);
       d.data.sessions = (d.data.sessions || 0) + 1;
       d.data.prompts = (d.data.prompts || 0) + (s.data?.promptCount || 0);
       const hl: string[] = d.data.highlights || [];
@@ -455,7 +512,8 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
       d.data.highlights = hl;
       d.weight = Math.min(5, 1 + d.data.sessions / 5);
       d.touches += s.touches;
-      for (const { node, w } of neighbors(db, s.id)) if (node.id !== did) link(db, did, node.id, w);
+      adj ||= adjacency(db); // a session's own edges never change while folding others
+      for (const { node, w } of neighbors(db, s.id, adj)) if (node.id !== did) link(db, did, node.id, w);
       removeNode(db, s.id);
       try {
         fs.unlinkSync(sessionFile(s.id.slice('session:'.length)));
@@ -466,7 +524,7 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
     }
 
     // 2. Merge near-duplicate notes.
-    const notes = Object.values(db.nodes).filter((n) => n.type === 'note' && n.project === project);
+    const notes = live(project).filter((n) => n.type === 'note');
     for (let i = 0; i < notes.length; i++) {
       const a = notes[i];
       if (!db.nodes[a.id]) continue;
@@ -485,21 +543,23 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
     }
 
     // 3. Auto-captured facts get their own cap, so they never crowd out sessions and files.
-    const facts = Object.values(db.nodes)
-      .filter((n) => n.type === 'note' && n.project === project && n.data?.kind && !n.data?.pinned)
+    const facts = live(project)
+      .filter((n) => n.type === 'note' && n.data?.kind && !n.data?.pinned)
       .sort((x, y) => score(y, cfg.halfLifeDays, now) - score(x, cfg.halfLifeDays, now));
     for (const n of facts.slice(MAX_FACTS_PER_PROJECT)) {
       removeNode(db, n.id);
       rep.pruned++;
     }
+  }
 
-    // 4. Cap node count by score (projects, digests and pinned notes are kept).
-    recomputeTouches(db, project);
-    const prunable = Object.values(db.nodes)
-      .filter((n) => n.project === project && n.type !== 'project' && n.type !== 'digest' && !n.data?.pinned)
+  // 4. Cap node count by score (projects, digests and pinned notes are kept). Touches first, for every project in one pass.
+  recomputeTouches(db);
+  for (const project of byProject.keys()) {
+    const all = live(project);
+    const prunable = all
+      .filter((n) => n.type !== 'project' && n.type !== 'digest' && !n.data?.pinned)
       .sort((x, y) => score(x, cfg.halfLifeDays, now) - score(y, cfg.halfLifeDays, now));
-    const total = Object.values(db.nodes).filter((n) => n.project === project).length;
-    let excess = total - cfg.maxNodesPerProject;
+    let excess = all.length - cfg.maxNodesPerProject;
     for (const n of prunable) {
       if (excess <= 0) break;
       if (n.type === 'session' && now - n.updated < 2 * DAY) continue;
@@ -508,8 +568,8 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
       rep.pruned++;
     }
     // Forget stale, unused trivia even under the cap.
-    for (const n of Object.values(db.nodes)) {
-      if (n.project !== project || (n.type !== 'topic' && n.type !== 'file')) continue;
+    for (const n of all) {
+      if (!db.nodes[n.id] || (n.type !== 'topic' && n.type !== 'file')) continue;
       if (score(n, cfg.halfLifeDays, now) < 0.05) {
         removeNode(db, n.id);
         rep.pruned++;
@@ -521,8 +581,32 @@ export function consolidate(db: MemoryDB, cfg: GrugConfig['memory'], now = Date.
   return rep;
 }
 
+export interface PendingOpts {
+  /** A session whose start folder matches is not remembered; its buffer is deleted once a day old. */
+  skipCwd?: (cwd: string) => boolean;
+  /** Read buffers untouched this many days are deleted (the session is over and already in memory). 0 = keep. */
+  keepDays?: number;
+}
+
+/** The start folder from a buffer's first line (the start event), without reading the whole file. */
+function startCwd(f: string): string {
+  try {
+    const fd = fs.openSync(path.join(paths.sessions(), f), 'r');
+    try {
+      const buf = Buffer.alloc(1024);
+      const len = fs.readSync(fd, buf, 0, buf.length, 0);
+      const m = buf.toString('utf8', 0, len).match(/^\{"t":"start"[^\n]*?"cwd":("(?:[^"\\]|\\.)*")/);
+      return m ? JSON.parse(m[1]) : '';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
 /** Ingest every session buffer that changed since its last ingest (catches missed SessionEnd). */
-export function ingestPending(db: MemoryDB, quietMs = 0): number {
+export function ingestPending(db: MemoryDB, quietMs = 0, opts: PendingOpts = {}): number {
   let n = 0;
   let files: string[] = [];
   try {
@@ -531,6 +615,17 @@ export function ingestPending(db: MemoryDB, quietMs = 0): number {
     return 0;
   }
   const now = Date.now();
+  const ledger = (db.ingested ||= {});
+  const present = new Set<string>();
+  const ingest: IngestOpts = { touched: new Set() };
+  const drop = (f: string) => {
+    try {
+      fs.unlinkSync(path.join(paths.sessions(), f));
+      return true;
+    } catch {
+      return false;
+    }
+  };
   for (const f of files) {
     const id = f.replace(/\.jsonl$/, '');
     let mtime = 0;
@@ -539,18 +634,29 @@ export function ingestPending(db: MemoryDB, quietMs = 0): number {
     } catch {
       continue;
     }
-    if (now - mtime < quietMs) continue;
     const node = db.nodes[`session:${id}`];
-    if (node && (node.data?.ingestedAt || 0) >= mtime) continue;
-    if (ingestSession(db, id)) n++;
-    else if (now - mtime > 7 * DAY) {
-      try {
-        fs.unlinkSync(path.join(paths.sessions(), f));
-      } catch {
-        /* ignore */
-      }
+    const read = Math.max(ledger[id] || 0, node?.data?.ingestedAt || 0) >= mtime;
+    if (read && opts.keepDays && now - mtime > opts.keepDays * DAY && drop(f)) continue;
+    // A throwaway session's buffer serves only its own (short) run: gone a day later, read or not.
+    if (read && opts.skipCwd && now - mtime > DAY && !node && opts.skipCwd(startCwd(f)) && drop(f)) continue;
+    present.add(id);
+    if (read) continue;
+    if (quietMs && now - mtime < quietMs) continue; // (mtime can be a fraction of a ms ahead of Date.now())
+    const events = readBuffer(id);
+    const start = events.find((e) => e.t === 'start') as Extract<BufferEvent, { t: 'start' }> | undefined;
+    if (start?.cwd && opts.skipCwd?.(start.cwd)) {
+      ledger[id] = mtime;
+      if (now - mtime > DAY && drop(f)) present.delete(id);
+      continue;
     }
+    ingest.edgesOf ||= sessionEdgeIndex(db);
+    const ok = ingestSession(db, id, events, ingest);
+    ledger[id] = mtime;
+    if (ok) n++;
+    else if (now - mtime > 7 * DAY && drop(f)) present.delete(id);
   }
+  if (ingest.touched!.size) recomputeTouches(db, ingest.touched);
+  for (const id of Object.keys(ledger)) if (!present.has(id)) delete ledger[id];
   return n;
 }
 

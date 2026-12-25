@@ -11,13 +11,18 @@ import { recordActivity } from '../stats.js';
 import { writeGraphHtml } from './graphhtml.js';
 import { consolidate, ingestPending, loadMemory, MemoryDB, saveMemory } from './store.js';
 import { exportVault } from './vault.js';
+import { throwaway } from '../throwaway.js';
 
 // A maintain run on a big history takes a minute or more. Breaking the lock on age alone (it was 60 s) let a second run
 // start next to a live one; both slowed down, more broke in, and ~40 piled up for hours, each saving over the others
-// (2026-12-14). A lock is stale only when its holder is gone, or after LOCK_MAX_MS as a last resort.
-const LOCK_MAX_MS = 20 * 60 * 1000;
+// (2026-12-14). A lock is stale only when its holder is gone, or after LOCK_MAX_MS as a last resort. 20 min was still
+// too short for a slow run: 18 copies piled up again (2026-12-21), each ~550 MB.
+const LOCK_MAX_MS = 3 * 60 * 60 * 1000;
 const lockFile = () => path.join(paths.home(), 'memory.lock');
 const lastFile = () => path.join(paths.home(), 'maintain-last');
+const fullFile = () => path.join(paths.home(), 'maintain-full');
+/** With nothing new to read, the consolidate + vault + graph pass (seconds on a big memory) runs at most this often. */
+const FULL_EVERY_MS = 6 * 60 * 60 * 1000;
 
 function alive(pid: number): boolean {
   if (!pid || pid === process.pid) return pid === process.pid;
@@ -65,8 +70,9 @@ export function withMemoryLock<T>(fn: () => T): T | null {
       try {
         return fn();
       } finally {
+        // Only remove our own lock: if it was broken meanwhile, the file now belongs to another run.
         try {
-          fs.unlinkSync(lock);
+          if (parseInt(fs.readFileSync(lock, 'utf8'), 10) === process.pid) fs.unlinkSync(lock);
         } catch {
           /* ignore */
         }
@@ -95,14 +101,38 @@ export interface MaintainResult {
   nodes: number;
   vaultDir: string;
   graph: string;
+  /** Nothing new was read and a full pass ran recently: consolidate, vault and graph were left alone. */
+  skipped?: boolean;
 }
 
-export function maintain(opts: { quietMs?: number } = {}): MaintainResult | null {
+export function maintain(opts: { quietMs?: number; force?: boolean } = {}): MaintainResult | null {
   const cfg = loadConfig();
   return withMemoryLock(() => {
     const db: MemoryDB = loadMemory();
-    const ingested = ingestPending(db, opts.quietMs ?? 0);
-    const rep = consolidate(db, cfg.memory);
+    const skipCwd = (cwd: string) => throwaway(cfg, cwd);
+    const sig = () => Object.entries(db.ingested || {}).reduce((a, [k, v]) => a + k.length + v, 0);
+    const ledgerBefore = sig();
+    const ingested = ingestPending(db, opts.quietMs ?? 0, { skipCwd, keepDays: cfg.memory.foldAfterDays });
+    const stamp = (f: string) => {
+      try {
+        fs.writeFileSync(f, String(Date.now()));
+      } catch {
+        /* best-effort */
+      }
+    };
+    let lastFull = 0;
+    try {
+      lastFull = fs.statSync(fullFile()).mtimeMs;
+    } catch {
+      /* never */
+    }
+    // Nothing new: decay-driven pruning and the vault can wait (the daemon asks every 20 min, hooks after every session).
+    if (!ingested && !opts.force && Date.now() - lastFull < FULL_EVERY_MS) {
+      if (sig() !== ledgerBefore) saveMemory(db);
+      stamp(lastFile());
+      return { ingested, folded: 0, merged: 0, pruned: 0, nodes: Object.keys(db.nodes).length, vaultDir: '', graph: paths.graphHtml(), skipped: true };
+    }
+    const rep = consolidate(db, cfg.memory, Date.now(), skipCwd);
     saveMemory(db);
     let vaultDir = '';
     try {
@@ -121,11 +151,8 @@ export function maintain(opts: { quietMs?: number } = {}): MaintainResult | null
         msg: `Memory: +${ingested} session(s), folded ${rep.folded}, merged ${rep.merged}, pruned ${rep.pruned} → ${rep.nodes} nodes`
       });
     }
-    try {
-      fs.writeFileSync(lastFile(), String(Date.now()));
-    } catch {
-      /* best-effort */
-    }
+    stamp(lastFile());
+    stamp(fullFile());
     return { ingested, ...rep, vaultDir, graph: paths.graphHtml() };
   });
 }

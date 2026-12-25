@@ -128,6 +128,16 @@ export interface GrugConfig {
   modelAlert: {
     enabled: boolean;
   };
+  /** Tell the user when a chat keeps compacting: each compaction restarts it far above a new chat (again at after x3, x9). */
+  compactAlert: {
+    enabled: boolean;
+    after: number;
+  };
+  /** In the desktop app, grug-live enforces grug's own `slim`: the app ignores `enabledPlugins: false` and
+   *  `skillOverrides` for plugins it syncs, so the plugin drops those plugins' tools and listing lines itself. */
+  appSlim: {
+    enabled: boolean;
+  };
   /** Let Claude Code compact on its own at this context size (0 = leave Claude Code's default). grug restores its handoff afterwards. */
   autoCompact: {
     windowTokens: number;
@@ -248,6 +258,13 @@ export interface GrugConfig {
     /** Keep a text-only copy of every conversation so `history` still finds it after Claude Code cleans up its transcripts. */
     archive: boolean;
     archiveMaxMb: number;
+    /**
+     * Sessions whose working folder is in the OS temp folder (scripts running `claude -p` in a mkdtemp dir, e.g. Prajna's
+     * engine: ~550 runs/day, 89% of all session buffers on 2026-12-21). 'skip': no start context, style, memory brief or
+     * recall is injected and nothing is kept in memory (output trims and guards still apply). 'auto' = skip unless
+     * GRUG_HOME is set (tests and benches sandbox it and run in temp folders). 'keep' = treat like any project.
+     */
+    tempDirs: 'auto' | 'skip' | 'keep';
   };
 }
 
@@ -310,6 +327,13 @@ export function defaultConfig(): GrugConfig {
       minExtraUsd: 0.25
     },
     modelAlert: {
+      enabled: true
+    },
+    compactAlert: {
+      enabled: true,
+      after: 4
+    },
+    appSlim: {
       enabled: true
     },
     autoCompact: {
@@ -381,7 +405,8 @@ export function defaultConfig(): GrugConfig {
       maxNodesPerProject: 400,
       vaultDir: path.join(grugHome(), 'vault'),
       archive: true,
-      archiveMaxMb: 60
+      archiveMaxMb: 60,
+      tempDirs: 'auto'
     }
   };
 }
@@ -400,7 +425,8 @@ const ENUMS: Record<string, string[]> = { terse: ['off', 'lite', 'full'], 'routi
   'platforms.antigravity.rewrite': ['ask', 'allow', 'off'],
   'platforms.codex.rewrite': ['auto', 'allow', 'off'],
   'platforms.antigravity.mcpTools': ['lean', 'full'],
-  'platforms.codex.mcpTools': ['shell', 'lean', 'full']
+  'platforms.codex.mcpTools': ['shell', 'lean', 'full'],
+  'memory.tempDirs': ['auto', 'skip', 'keep']
 };
 
 const RANGES: Record<string, [number, number]> = {

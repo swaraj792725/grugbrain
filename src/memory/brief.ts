@@ -95,7 +95,8 @@ export function recall(
   for (const n of projectNodes(db, project)) {
     if (exclude.has(n.id) || n.type === 'project') continue;
     let rel = 0;
-    const hay = (n.label + ' ' + (n.data?.outcome || '') + ' ' + (n.data?.prompts || []).join(' ')).toLowerCase();
+    const words = [n.data?.prompts, n.data?.highlights].flatMap((v) => (Array.isArray(v) ? v : [])); // a digest's prompts is a count
+    const hay = (n.label + ' ' + (n.data?.outcome || '') + ' ' + words.join(' ')).toLowerCase();
     for (const k of kws) if (hay.includes(k.toLowerCase())) rel += 1;
     if (n.type === 'topic' && kws.includes(n.label)) rel += 1;
     rel += similarity(kwText, hay) * 2;

@@ -21,14 +21,14 @@ import { appSummaryLine, statusLineShown } from './statusline.js';
 import { estimateTokens } from './tokens.js';
 import { cachedUpdate } from './update.js';
 import { meterTranscript } from './meter.js';
-import { effectiveWindow, updateFloor } from './floor.js';
+import { compactFigures, effectiveWindow, updateFloor } from './floor.js';
 import { buildHandoff, coldCacheCost, contextSize, costPerReply, handoffText, saveHandoff, takeHandoff } from './handoff.js';
 import { autoRecall } from './recall.js';
 import { isCodeProject, refreshGraphSoon, sessionCodeMap } from './graph.js';
 import { scanFacts } from './facts.js';
 import { archiveSession } from './archive.js';
 import { imageAlert, mediaPostTool, mediaPreTool } from './mediaguard.js';
-import { modelNotice } from './modelnotice.js';
+import { compactNotice, modelNotice } from './modelnotice.js';
 import { navPreTool } from './navhint.js';
 import { scoreAdoption } from './adoption.js';
 import { analyzeTranscript, topConsumers } from './ctxbreak.js';
@@ -37,6 +37,7 @@ import { scoreRecalls } from './recalltune.js';
 import { verifyAtStop } from './verify.js';
 import { editGuardMessage } from './editguard.js';
 import { conventionHint } from './conventions.js';
+import { throwaway } from './throwaway.js';
 import { typeBaseline, typeCheckMessage } from './typecheck.js';
 import { bashFileOps } from './bashops.js';
 import { BATCH_RULE, batchNudge } from './batching.js';
@@ -88,12 +89,15 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
   const sid = input.session_id || 'unknown';
   const cwd = input.cwd || process.cwd();
   const now = Date.now();
+  // A script's `claude -p` in a temp folder: no style, memory or recall goes in, nothing is kept (see throwaway.ts).
+  const tossed = throwaway(cfg, cwd);
 
   switch (event) {
     case 'session-start': {
       appendBuffer(sid, { t: 'start', ts: now, cwd, source: input.source });
       // After compaction or /clear, earlier file reads are no longer in context. A resume brings the conversation back whole.
       if (input.source === 'compact' || input.source === 'clear') appendBuffer(sid, { t: 'compact', ts: now });
+      if (tossed) return null;
       ensureDaemon();
       // On resume, grug's start blocks are usually still in the conversation: do not send them twice.
       const present = input.source === 'resume' ? startBlocksInContext(input.transcript_path) : new Set<string>();
@@ -163,6 +167,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       const prompt = input.prompt || '';
       const priorEvents = cfg.taskBoundary.enabled ? readBuffer(sid) : [];
       appendBuffer(sid, { t: 'prompt', ts: now, text: stripPrivate(prompt).slice(0, 2000) });
+      if (tossed) return null;
       let alert =
         [
           contextAlert(cfg, sid, cwd, input.transcript_path, now),
@@ -236,7 +241,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
         }
         // A subagent starts with an empty context: add recall + code hints for the task it is given.
         const task: string = typeof ti.prompt === 'string' ? ti.prompt : '';
-        if (cfg.autoRecall.enabled && cfg.autoRecall.subagents && task && !task.includes('[grugbrain recall')) {
+        if (!tossed && cfg.autoRecall.enabled && cfg.autoRecall.subagents && task && !task.includes('[grugbrain recall')) {
           const r = autoRecall({ cfg, sessionId: sid, cwd, prompt: task, transcriptPath: input.transcript_path, now, isolated: true });
           if (r) {
             out.prompt = `${task}\n\n${r.text}`;
@@ -256,7 +261,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
           }
         }
         try {
-          const hint = conventionHint(cfg, sid, cwd, String(input.tool_input?.file_path || ''), now);
+          const hint = tossed ? undefined : conventionHint(cfg, sid, cwd, String(input.tool_input?.file_path || ''), now);
           if (hint) return { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: hint } };
         } catch {
           /* best-effort */
@@ -455,6 +460,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
     }
 
     case 'subagent-start': {
+      if (tossed) return null;
       // Subagents get no SessionStart/UserPromptSubmit hooks, so carry the two cheap rules over.
       const parts: string[] = [];
       const style = terseStyle(cfg.terse);
@@ -474,6 +480,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       }
       const text = (typeof input.last_assistant_message === 'string' && input.last_assistant_message.trim()) || lastAssistantText(input.transcript_path);
       if (text) appendBuffer(sid, { t: 'assistant', ts: now, text: text.slice(0, 4000) });
+      if (tossed) return null;
       // Pick durable facts as the session goes (only new bytes), so a long session loses none to the tail window.
       if (cfg.memory.enabled) captureFacts(sid, input.transcript_path, cwd, now, false);
       const notice = input.agent_id ? undefined : await guardWindow(cfg, input.transcript_path, cwd);
@@ -515,6 +522,10 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
         meterTranscript(sid, input.transcript_path, path.basename(cwd));
       } catch {
         /* best-effort */
+      }
+      if (tossed) {
+        appendBuffer(sid, event === 'session-end' ? { t: 'end', ts: now, reason: input.reason } : { t: 'compact', ts: now });
+        return null;
       }
       const text = lastAssistantText(input.transcript_path);
       if (text) appendBuffer(sid, { t: 'assistant', ts: now, text: text.slice(0, 4000) });
@@ -632,7 +643,7 @@ function taskShiftNotice(cfg: ReturnType<typeof loadConfig>, sid: string, cwd: s
  */
 function modelAlertFor(cfg: ReturnType<typeof loadConfig>, sid: string, transcript: string, now: number): string | undefined {
   const cs = contextSize(transcript);
-  const n = modelNotice(cfg, sid, cs.model, cs.tokens, now);
+  const n = modelNotice(cfg, sid, cs.model, cs.tokens, now) || compactNotice(cfg, sid, cs.model, now, compactFigures());
   return n ? `🪨 grugbrain: ${n}` : undefined;
 }
 
