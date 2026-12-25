@@ -10,7 +10,8 @@ const statusAtom = atom({ plugin: 'grug-live', key: 'status' } as const, {})
 let argv: string[] | null = null
 let status: Status = {}
 let busy = false
-let notified = ''
+/** Alerts already toasted, without their numbers: the size in the context alert changes on almost every refresh. */
+const toasted = new Set<string>()
 let lastRefresh = 0
 let shown = ''
 /** While idle the numbers barely move: refresh every minute instead of every 15 s (each refresh starts a node process),
@@ -34,6 +35,23 @@ let drew = false
 let staged = false
 /** Why the band passed (survey / quiet / no picture), told once per reason: doctor shows it per folder. */
 const skipped = new Set<string>()
+/** A throwaway session (see isThrowaway): nothing is run or written for it. */
+let off = false
+/** A script's run (`claude -p`, the Agent SDK) or one in the OS temp folder: nobody watches it, and its heartbeats piled
+ *  up in the chat's list of open sessions. The app's own entrypoint is `claude-desktop`. */
+async function isThrowaway($: any, dir: string) {
+  let entry: string | undefined
+  let tmp: string | undefined
+  try {
+    entry = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+    tmp = await $.env.get('TMPDIR')
+  } catch {
+    /* unreadable: go by the folder */
+  }
+  if (entry?.startsWith('sdk')) return true
+  const roots = ['/tmp', '/private/tmp', '/var/folders', '/private/var/folders', tmp?.replace(/\/+$/, '')]
+  return roots.some(r => !!r && (dir === r || dir.startsWith(`${r}/`)))
+}
 function skip($: any, e: any, next: any, why: string) {
   if (!skipped.has(why)) {
     skipped.add(why)
@@ -42,6 +60,7 @@ function skip($: any, e: any, next: any, why: string) {
   return next(e)
 }
 async function ping($: any, kind: string) {
+  if (off) return
   try {
     if (!argv) argv = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`)).argv
     await $.process.run([...argv!.slice(0, -1), 'live-ping', ...kind.split(' ')], { timeoutMs: 4000 })
@@ -54,7 +73,7 @@ async function ping($: any, kind: string) {
  *  Weekly dollars go first when it would not fit; the full alert goes to a toast. */
 export function line(s: Status): string {
   const parts = [s.grug?.short ?? (busy ? 'WATCH CLAUDE' : 'grug on')]
-  if (s.savedPct !== undefined && s.savedPct > 0) parts.push(`${Math.round(s.savedPct * 100)}% saved`)
+  if (s.savedPct !== undefined && s.savedPct > 0) parts.push(`${Math.round(s.savedPct * 100)}% saved${s.estimated ? ' est.' : ''}`)
   const usd = s.netUsd !== undefined && s.netUsd >= 1 ? `$${Math.round(s.netUsd)}/wk` : ''
   if (usd) parts.push(usd)
   if (s.tokens && s.limit && s.tokens / s.limit >= 0.75) parts.push(`ctx ${Math.round(s.tokens / 1000)}k`)
@@ -91,17 +110,31 @@ async function loadSleep($: any) {
 /** No prompt yet this session: the latest transcript is the previous chat's, so grug sleeps until the first prompt. */
 let fresh = true
 
+/** Toast the first alert, once per kind: the context one again after the chat shrank, the cache one after it went. */
+function alertToast($: any) {
+  const alerts = status.alerts ?? []
+  const shrunk = status.tokens !== undefined && !!status.limit && status.tokens < status.limit
+  const cold = alerts.some(a => a.startsWith('cache expired'))
+  for (const k of toasted) if ((shrunk && k.startsWith('context is')) || (!cold && k.startsWith('cache expired'))) toasted.delete(k)
+  const alert = alerts[0]
+  if (!alert || status.quiet) return
+  const key = alert.replace(/[\d.]+[kM]?/g, '#')
+  if (toasted.has(key)) return
+  toasted.add(key)
+  $.ui.toast(`grug: ${alert}`)
+}
+
 async function refresh($: any) {
+  if (off) return
   lastRefresh = Date.now()
   try {
     if (!argv) argv = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`)).argv
     // the act on show now, so grug walks into the cave (or out of it) once, not on every refresh
     const from = status.grug?.act ? ['--from', status.grug.act] : []
-    const r = await $.process.run([...argv!, ...(busy ? ['--busy'] : []), ...(fresh ? ['--start'] : []), ...from], { timeoutMs: 8000 })
+    const id = await currentSid($)
+    const r = await $.process.run([...argv!, ...(id ? ['--sid', id] : []), ...(busy ? ['--busy'] : []), ...(fresh ? ['--start'] : []), ...from], { timeoutMs: 8000 })
     if (r.exitCode === 0) status = JSON.parse(r.stdout || '{}')
-    const alert = (status.alerts ?? [])[0]
-    if (alert && alert !== notified && !status.quiet) $.ui.toast(`grug: ${alert}`)
-    notified = alert ?? ''
+    alertToast($)
     show($)
     await update($, statusAtom, () => status)
   } catch {
@@ -145,9 +178,32 @@ let beatAt = 0
 let beatBusy = false
 let polling = false
 const seen = new Set<string>()
+/** A message whose submit failed this often is given up (same number as in src/bridge.ts). */
+const MAX_TRIES = 3
+
+/** The session id of the moment: /clear changes it and raises no session.start. */
+async function currentSid($: any) {
+  try {
+    const id = await $.session.id()
+    if (id && id !== sid) {
+      const old = sid
+      sid = id
+      if (old) {
+        seen.clear()
+        toasted.clear()
+        beatAt = 0
+        // the plugin cannot delete: a zero time takes the old id off the chat's list of open sessions
+        if (bridge) await $.fs.write(`${bridge}/sessions/${old}.json`, JSON.stringify({ sid: old, cwd, busy: false, seen: 0 }))
+      }
+    }
+  } catch {
+    /* keep the last one */
+  }
+  return sid
+}
 
 async function heartbeat($: any, force = false) {
-  if (!bridge || !sid) return
+  if (!bridge || !(await currentSid($))) return
   const now = Date.now()
   if (!force && now - beatAt < HEARTBEAT_MS && beatBusy === busy) return
   beatAt = now
@@ -160,7 +216,7 @@ async function heartbeat($: any, force = false) {
 }
 
 /** Messages from the chat for this session, oldest first, that nobody took yet. */
-export async function pending($: any): Promise<{ id: string; text: string; from: string; at: number; sid: string }[]> {
+export async function pending($: any): Promise<{ id: string; text: string; from: string; at: number; sid: string; tries: number }[]> {
   let names: string[] = []
   try {
     names = (await $.fs.list(`${bridge}/inbox`)).filter((f: any) => f.kind === 'file' && f.name.endsWith('.json')).map((f: any) => f.name)
@@ -173,8 +229,16 @@ export async function pending($: any): Promise<{ id: string; text: string; from:
     seen.add(n)
     try {
       const m = JSON.parse(await $.fs.read(`${bridge}/inbox/${n}`))
-      if (m.sid !== sid || (await $.fs.exists(`${bridge}/delivered/${m.id}.json`))) continue
-      out.push(m)
+      if (m.sid !== sid) continue
+      const done = `${bridge}/delivered/${m.id}.json`
+      let tries = 0
+      if (await $.fs.exists(done)) {
+        // taken, unless the submit failed and there are tries left
+        const d = JSON.parse(await $.fs.read(done))
+        if (!d.failed || (d.tries ?? 0) >= MAX_TRIES) continue
+        tries = d.tries ?? 0
+      }
+      out.push({ ...m, tries })
     } catch {
       seen.delete(n) // half written: look again next poll
     }
@@ -193,13 +257,30 @@ async function pollBridge($: any) {
   try {
     await heartbeat($)
     if (busy) return
-    const ms = await pending($)
-    if (!ms.length) return
-    // several at once go in one turn; its reply answers all of them
-    for (const m of ms) await $.fs.write(`${bridge}/delivered/${m.id}.json`, JSON.stringify({ id: m.id, sid, at: Date.now(), mode: 'turn' }))
-    $.ui.toast(`grug: message from Claude ${ms[0].from}`)
-    busy = true
-    await $.prompt.submit({ text: ms.map(framed).join('\n\n') })
+    const all = await pending($)
+    if (!all.length) return
+    // several new ones go in one turn (its reply answers all of them); one that failed goes alone, fewest tries first,
+    // so it cannot sink the others again
+    const fresh = all.filter(m => !m.tries)
+    const ms = fresh.length ? fresh : [[...all].sort((a, b) => a.tries - b.tries || a.at - b.at)[0]!]
+    for (const m of all) if (!ms.includes(m)) seen.delete(`${m.id}.json`)
+    let entered = false
+    try {
+      for (const m of ms) await $.fs.write(`${bridge}/delivered/${m.id}.json`, JSON.stringify({ id: m.id, sid, at: Date.now(), mode: 'turn' }))
+      if (!ms[0]!.tries) $.ui.toast(`grug: message from Claude ${ms[0]!.from}`)
+      busy = true
+      const r = await $.prompt.submit({ text: ms.map(framed).join('\n\n') })
+      entered = r?.drop === undefined // refused without a throw
+    } catch {
+      /* marked failed below */
+    }
+    if (entered) return
+    busy = false
+    for (const m of ms) {
+      // no sid, so the Stop hook answers it with no other turn's reply
+      await $.fs.write(`${bridge}/delivered/${m.id}.json`, JSON.stringify({ id: m.id, sid: '', failed: true, tries: m.tries + 1 }))
+      seen.delete(`${m.id}.json`)
+    }
   } catch {
     /* the next poll tries again with what is left */
   } finally {
@@ -209,14 +290,16 @@ async function pollBridge($: any) {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    off = await isThrowaway($, e.cwd)
+    if (off) return next(e)
     void ping($, 'session')
     cwd = e.cwd
     try {
       bridge = JSON.parse(await $.fs.read(`${$.plugin.root}/grug.json`)).bridge ?? ''
-      sid = await $.session.id()
     } catch {
       bridge = ''
     }
+    await currentSid($)
     await loadSleep($)
     if (sleepSvg && !status.grug) await update($, statusAtom, () => ({ ...status, grug: { ...SLEEP_SCENE, svg: sleepSvg } }))
     await refresh($)
@@ -258,6 +341,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId) return next(e) // a subagent ended: the main turn goes on
     busy = false
     await refresh($)
     void pollBridge($)
@@ -268,7 +352,7 @@ export const register: Register = on => {
    *  drawn on the desktop (grug asleep until the first status); the terminal draws no SVG, and a survey or the
    *  terminal's own grug status line come first. */
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.surface === 'terminal') return next(e)
+    if (off || e.surface === 'terminal') return next(e)
     if (e.props.hasSurvey) return skip($, e, next, 'survey')
     const s = await read($, statusAtom)
     // the band can be asked for before session.start has read the picture

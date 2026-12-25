@@ -34,6 +34,8 @@ export interface SlimState {
   hidden: string[];
   /** Plugins grug turned off: `name@marketplace` -> the enabledPlugins value before (null = not set). */
   plugins: Record<string, boolean | null>;
+  /** Plugin keys the user turned back on after grug turned them off: never planned again. */
+  kept: string[];
   at?: string;
 }
 
@@ -46,6 +48,7 @@ export function loadSlimState(): SlimState {
   return {
     hidden: r.ok && Array.isArray(r.value?.hidden) ? r.value.hidden.filter((x) => typeof x === 'string') : [],
     plugins: Object.fromEntries(Object.entries(pl).filter(([, v]) => v === null || typeof v === 'boolean')),
+    kept: r.ok && Array.isArray(r.value?.kept) ? r.value.kept.filter((x) => typeof x === 'string') : [],
     at: r.ok ? r.value?.at : undefined
   };
 }
@@ -53,7 +56,7 @@ export function loadSlimState(): SlimState {
 /** Save part of the state, keeping the rest (skills and plugins share the file). */
 export function saveSlimState(part: Partial<SlimState>): void {
   const cur = loadSlimState();
-  writeJsonAtomic(stateFile(), { hidden: cur.hidden, plugins: cur.plugins, ...part, at: new Date().toISOString() });
+  writeJsonAtomic(stateFile(), { hidden: cur.hidden, plugins: cur.plugins, kept: cur.kept, ...part, at: new Date().toISOString() });
 }
 
 export function transcripts(days: number): string[] {
@@ -165,6 +168,7 @@ export function planSlim(opts: { days?: number; minObservedDays?: number } = {})
   for (const name of latest?.names || []) {
     if (!name.includes(':') || isUsed(name)) continue; // plugin skills only, never one in use
     if (overrides[name] !== undefined) continue; // the user's own override, or already hidden by grug
+    if (state.hidden.includes(name)) continue; // the user removed grug's override: only doctor --fix puts it back
     if ((firstSeen[name] ?? 0) > Date.now() - minObserved * 864e5) continue; // too new to judge
     hide.push({ name, chars: chars[name] || 0 });
   }

@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { ensureDir, loadConfig, paths, writeJsonAtomic } from './config.js';
-import { health, installedCli, MARK } from './install.js';
+import { health, hookMap, installedCli, MARK } from './install.js';
 import { proxyHealth } from './proxy/server.js';
 import { recordActivity } from './stats.js';
 import { fmtUsd } from './tokens.js';
@@ -269,17 +269,10 @@ function benchCli(): string {
   return fs.existsSync(installedCli()) ? installedCli() : me;
 }
 
-function hookSettings(): any {
+/** The installer's own hook table (same events, matchers and timeouts), pointed at the build under test. */
+export function hookSettings(): any {
   const cli = benchCli();
-  const cmd = (e: string) => ({ type: 'command', command: `"${process.execPath}" "${cli}" hook ${e} ${MARK}`, timeout: 10 });
-  return {
-    SessionStart: [{ hooks: [cmd('session-start')] }],
-    UserPromptSubmit: [{ hooks: [cmd('user-prompt')] }],
-    PreToolUse: [{ matcher: 'Read|Grep|Edit|Write|MultiEdit', hooks: [cmd('pre-tool')] }],
-    PostToolUse: [{ matcher: 'Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Grep|Glob', hooks: [cmd('post-tool')] }],
-    SubagentStart: [{ hooks: [cmd('subagent-start')] }],
-    Stop: [{ hooks: [{ ...cmd('stop'), timeout: 120 }] }]
-  };
+  return hookMap((e) => `"${process.execPath}" "${cli}" hook ${e} ${MARK}`);
 }
 
 let ownBuildRun = false;
@@ -328,6 +321,13 @@ export interface BenchOptions {
 
 export async function runBench(opts: BenchOptions): Promise<{ results: ArmResult[]; file: string }> {
   const log = opts.log || (() => {});
+  // Before anything is spent: a typo or a bad count would run no tasks and still print a verdict.
+  const unknown = (opts.taskIds || []).filter((id) => !TASKS.some((t) => t.id === id));
+  if (unknown.length) throw new Error(`unknown bench task: ${unknown.join(', ')} (tasks: ${TASKS.map((t) => t.id).join(', ')})`);
+  if (!Number.isInteger(opts.runs) || opts.runs < 1) throw new Error(`--runs wants a whole number of 1 or more, got ${opts.runs}`);
+  // The proxy is the separately running daemon with its own config: GRUG_SET never reaches it.
+  const daemonOnly = (opts.compare || '').split(',').map((p) => p.split('=')[0].trim()).filter((k) => /^(proxy(\.|$)|port$|upstream$)/.test(k));
+  if (daemonOnly.length) throw new Error(`--compare cannot test ${daemonOnly.join(', ')}: the running proxy reads its own config, so both arms would be identical`);
   const cfg = loadConfig();
   const up = await proxyHealth(cfg.port);
   if (!up) throw new Error(`grug proxy is not running on :${cfg.port} (start it: grug install)`);
@@ -343,20 +343,23 @@ export async function runBench(opts: BenchOptions): Promise<{ results: ArmResult
   const armSetup = (arm: 'off' | 'on') => {
     const env = { ...baseEnv };
     const settings: any = { env: {} };
+    // Every bench dir is a temp folder: without this the throwaway rule switches grug off in the arms that test it.
+    const keep = 'memory.tempDirs=keep';
     if (arm === 'off' && opts.compare) {
       // Ablation: grug on in both arms, the baseline with some features overridden.
       delete env.GRUG_DISABLE;
       env.GRUG_TAG = settings.env.GRUG_TAG = 'bench';
-      env.GRUG_SET = settings.env.GRUG_SET = opts.compare;
+      env.GRUG_SET = settings.env.GRUG_SET = `${opts.compare},${keep}`;
       settings.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${cfg.port}/__grug/tag/bench`;
       if (!hooksInstalled || ownBuild) settings.hooks = hookSettings();
     } else if (arm === 'off') {
+      delete env.GRUG_SET;
       env.GRUG_DISABLE = '1';
       settings.env.GRUG_DISABLE = '1';
       settings.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${cfg.port}/__grug/raw`;
     } else {
       delete env.GRUG_DISABLE;
-      delete env.GRUG_SET;
+      env.GRUG_SET = settings.env.GRUG_SET = keep;
       env.GRUG_TAG = 'bench';
       settings.env.GRUG_TAG = 'bench';
       settings.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${cfg.port}/__grug/tag/bench`;
@@ -443,12 +446,29 @@ export async function runBench(opts: BenchOptions): Promise<{ results: ArmResult
   writeJsonAtomic(file, { model: opts.model, runs: opts.runs, compare: opts.compare, results });
   const off = results.filter((r) => r.arm === 'off');
   const on = results.filter((r) => r.arm === 'on');
+  const paired = finishedPairs(results).results;
+  const cost = (arm: 'off' | 'on') => paired.filter((r) => r.arm === arm).reduce((s, r) => s + r.costUsd, 0);
   const sum = (xs: ArmResult[], f: (r: ArmResult) => number) => xs.reduce((s, r) => s + f(r), 0);
   recordActivity({
     kind: 'bench',
-    msg: `Bench (${opts.model}${opts.compare ? `, vs grug with ${opts.compare}` : ''}): quality ${sum(on, (r) => +r.pass)}/${on.length} vs ${sum(off, (r) => +r.pass)}/${off.length} baseline, cost ${fmtUsd(sum(on, (r) => r.costUsd))} vs ${fmtUsd(sum(off, (r) => r.costUsd))}`
+    msg: `Bench (${opts.model}${opts.compare ? `, vs grug with ${opts.compare}` : ''}): quality ${sum(on, (r) => +r.pass)}/${on.length} vs ${sum(off, (r) => +r.pass)}/${off.length} baseline, cost ${paired.length ? `${fmtUsd(cost('on'))} vs ${fmtUsd(cost('off'))}` : 'n/a (no finished pair)'}`
   });
   return { results, file };
+}
+
+/** Only (task, run) pairs where both arms finished: a failed run costs $0 and would read as a saving. Run = order within task and arm. */
+function finishedPairs(results: ArmResult[]): { results: ArmResult[]; excluded: number } {
+  const kept: ArmResult[] = [];
+  let excluded = 0;
+  for (const task of new Set(results.map((r) => r.task))) {
+    const off = results.filter((r) => r.task === task && r.arm === 'off');
+    const on = results.filter((r) => r.task === task && r.arm === 'on');
+    for (let i = 0; i < Math.max(off.length, on.length); i++) {
+      if (off[i] && on[i] && off[i].error === undefined && on[i].error === undefined) kept.push(off[i], on[i]);
+      else excluded++;
+    }
+  }
+  return { results: kept, excluded };
 }
 
 export function formatBench(results: ArmResult[], compare?: string): string {
@@ -458,11 +478,14 @@ export function formatBench(results: ArmResult[], compare?: string): string {
   rows.push(`${pad('task', 18)} ${pad('arm', 4)} ${pad('result', 6)} ${pad('cost', 9)} ${pad('fresh in', 9)} ${pad('cache rd', 9)} ${pad('output', 7)} turns`);
   for (const r of results)
     rows.push(`${pad(r.task, 18)} ${pad(r.arm, 4)} ${pad(r.pass ? 'PASS' : 'FAIL', 6)} ${pad(fmtUsd(r.costUsd), 9)} ${pad(String(r.freshTokens), 9)} ${pad(String(r.cacheReadTokens), 9)} ${pad(String(r.outputTokens), 7)} ${r.turns}`);
+  const { results: paired, excluded } = finishedPairs(results);
+  // Quality counts every run; money, tokens and turns only finished pairs.
   const agg = (arm: 'off' | 'on') => {
-    const xs = results.filter((r) => r.arm === arm);
+    const all = results.filter((r) => r.arm === arm);
+    const xs = paired.filter((r) => r.arm === arm);
     return {
-      pass: xs.filter((r) => r.pass).length,
-      n: xs.length,
+      pass: all.filter((r) => r.pass).length,
+      n: all.length,
       cost: xs.reduce((s, r) => s + r.costUsd, 0),
       inTok: xs.reduce((s, r) => s + r.inputTokens, 0),
       fresh: xs.reduce((s, r) => s + r.freshTokens, 0),
@@ -475,11 +498,14 @@ export function formatBench(results: ArmResult[], compare?: string): string {
   const pct = (a: number, b: number) => (b > 0 ? `${Math.round((1 - a / b) * 100)}%` : 'n/a');
   rows.push('');
   rows.push(`quality : grug ${on.pass}/${on.n} vs ${base} ${off.pass}/${off.n}`);
-  rows.push(`cost    : grug ${fmtUsd(on.cost)} vs ${base} ${fmtUsd(off.cost)}  (${pct(on.cost, off.cost)} saved)`);
-  rows.push(`tokens  : total input ${pct(on.inTok, off.inTok)} fewer, uncached input ${pct(on.fresh, off.fresh)} fewer, output ${pct(on.outTok, off.outTok)} fewer, turns ${on.turns} vs ${off.turns}`);
+  if (paired.length) {
+    rows.push(`cost    : grug ${fmtUsd(on.cost)} vs ${base} ${fmtUsd(off.cost)}  (${pct(on.cost, off.cost)} saved)`);
+    rows.push(`tokens  : total input ${pct(on.inTok, off.inTok)} fewer, uncached input ${pct(on.fresh, off.fresh)} fewer, output ${pct(on.outTok, off.outTok)} fewer, turns ${on.turns} vs ${off.turns}`);
+  } else rows.push('cost    : n/a (no run finished in both arms, nothing to compare)');
+  if (excluded) rows.push(`excluded: ${excluded} run pair(s) with a failed or missing run, not counted in cost, tokens or turns`);
   rows.push('(single runs are noisy: use --runs 3+ before trusting small differences)');
   const regress = results.filter((r) => r.arm === 'on' && !r.pass && results.some((o) => o.arm === 'off' && o.task === r.task && o.pass));
   if (regress.length) rows.push(`⚠ quality regressions on: ${[...new Set(regress.map((r) => r.task))].join(', ')}. Grug says: check these before trusting the savings.`);
-  else rows.push('no quality regressions.');
+  else if (paired.length) rows.push('no quality regressions.');
   return rows.join('\n');
 }

@@ -5,6 +5,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadConfig, paths, VERSION } from './config.js';
 import { cavemanCompress } from './compress/caveman.js';
@@ -17,7 +18,7 @@ import { addNote, loadMemory, MemoryDB, projectKey, projectNodes, saveMemory } f
 import { recordActivity, summarize } from './stats.js';
 import { estimateTokens, fmtTokens, fmtUsd } from './tokens.js';
 import { searchHistory } from './history.js';
-import { inbox, replyText, sendToCode, sessionsText, waitReply } from './bridge.js';
+import { inbox, liveSessions, replyText, sendToCode, sessionsText, waitReply } from './bridge.js';
 import { APP_MIME, CARD_URI, cardData, cardHtml, cardText } from './chatcard.js';
 import { estimateImageTokens, hasTool, imageSizeOfFile, IMAGE_RE, pdfPageCount, pdfText, PDF_RE, videoDuration, videoFrames, VIDEO_RE } from './media.js';
 
@@ -39,7 +40,7 @@ const CHAT_INSTRUCTIONS = `grugbrain links this chat to the user's Claude Code s
 - grug_status shows grug's card: token savings this week and the open Code sessions. Call it when the user mentions grug, savings, or their Code sessions.
 - ask_code(to, text) sends a message to an open Code session (to = project name from code_sessions) and waits for its reply; the session works on it with its own tools. code_inbox returns replies that came later.
 - At the start of a conversation, call code_inbox once if the user may be waiting on Code work.
-- history / recall search a project's earlier Code conversations and notes.`;
+- history / recall search a project's earlier Code conversations and notes. history needs dir (the project folder): this chat is in none.`;
 
 /** Tools listed in Codex / Antigravity by default: their schemas ride on every request and the rest went unused. */
 export const LEAN_TOOLS = ['history', 'recall', 'outline'];
@@ -388,6 +389,16 @@ function mediaInfoTool(args: Json): string {
   return `${file}: ${kb} KB. Not an image, PDF or video.`;
 }
 
+/** The desktop app starts this server in '/': there is no project to search, so name the ones there are. */
+function askForDir(): string {
+  const projects = Object.values(loadMemory().nodes)
+    .filter((n) => n.type === 'project' && n.data?.path)
+    .sort((a, b) => b.updated - a.updated)
+    .map((n) => String(n.data.path));
+  const dirs = [...new Set([...liveSessions().map((s) => s.cwd), ...projects])].slice(0, 8);
+  return `history searches one project: call it again with dir set to its folder.${dirs.length ? `\nRecent projects:\n${dirs.join('\n')}` : ''}`;
+}
+
 export function callTool(name: string, args: Json): string {
   const cfg = loadConfig();
   switch (name) {
@@ -452,7 +463,9 @@ export function callTool(name: string, args: Json): string {
       return out.length ? out.join('\n') + (total > max ? `\n(+${total - max} more matches; narrow the pattern)` : '') : 'No matches.';
     }
     case 'history': {
-      const out = searchHistory(args.dir || process.cwd(), String(args.query || ''));
+      const cwd = process.cwd();
+      if (!args.dir && (cwd === path.parse(cwd).root || cwd === os.homedir())) return askForDir();
+      const out = searchHistory(args.dir || cwd, String(args.query || ''));
       recordActivity({ kind: 'history', msg: `History lookup: ${String(args.query).slice(0, 60)}`, tokens: -estimateTokens(out) });
       return out;
     }
@@ -469,11 +482,13 @@ export function callTool(name: string, args: Json): string {
     }
     case 'remember': {
       const project = projectKey(args.dir || path.join(paths.home(), 'global'));
-      withMemoryLock(() => {
+      const saved = withMemoryLock(() => {
         const db = loadMemory();
         addNote(db, project, String(args.text).slice(0, 600), Date.now(), { pinned: true });
         saveMemory(db);
+        return true;
       });
+      if (saved === null) throw new Error('memory is busy, note not saved, try again');
       recordActivity({ kind: 'remember', msg: `Pinned note via MCP: ${String(args.text).slice(0, 80)}` });
       return 'Remembered.';
     }

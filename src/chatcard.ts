@@ -18,6 +18,7 @@ export interface CardData {
   svg: string;
   savedPct?: number;
   netUsd?: number;
+  estimated?: boolean;
   recent?: string;
   sessions: { project: string; cwd: string; busy: boolean; seen: string }[];
   waiting: number;
@@ -29,13 +30,14 @@ export function cardData(now = Date.now()): CardData {
   const sessions = liveSessions(now);
   const busy = sessions.some((s) => s.busy);
   const idleMs = last ? now - last.ts : Infinity;
-  const g = grugScene({ kind: last?.kind, alerts: [], busy, idleMs: busy ? 0 : idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd });
+  const g = grugScene({ kind: last?.kind, alerts: [], busy, idleMs: busy ? 0 : idleMs, savedPct: saved?.pct, netUsd: saved?.netUsd, estimated: saved?.estimated });
   return {
     act: g.act,
     say: g.say,
     svg: g.svg,
     savedPct: saved?.pct,
     netUsd: saved?.netUsd,
+    estimated: saved?.estimated,
     recent: last && now - last.ts < 3600_000 ? last.msg : undefined,
     sessions: sessions.map((s) => ({ project: path.basename(s.cwd), cwd: s.cwd, busy: !!s.busy, seen: ago(now - s.seen) })),
     waiting: outstanding().length
@@ -45,7 +47,7 @@ export function cardData(now = Date.now()): CardData {
 export function cardText(d: CardData): string {
   const head = [
     `grug: ${d.say.toLowerCase()}`,
-    d.savedPct !== undefined ? `${Math.round(d.savedPct * 100)}% saved this week` : '',
+    d.savedPct !== undefined ? `${Math.round(d.savedPct * 100)}% saved this week${d.estimated ? ' est.' : ''}` : '',
     d.netUsd !== undefined && d.netUsd >= 1 ? `~$${Math.round(d.netUsd)} (estimate)` : ''
   ].filter(Boolean).join(' · ');
   const ss = d.sessions.length
@@ -78,7 +80,7 @@ ul{list-style:none;margin:8px 0 0;padding:0}li{display:flex;gap:8px;align-items:
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function draw(d){
   if(d.svg&&d.svg!==draw.svg){document.getElementById('stage').innerHTML=d.svg;draw.svg=d.svg}
-  document.getElementById('pct').textContent=d.savedPct!=null?Math.round(d.savedPct*100)+'% saved':'grug on';
+  document.getElementById('pct').textContent=d.savedPct!=null?Math.round(d.savedPct*100)+'% saved'+(d.estimated?' est.':''):'grug on';
   document.getElementById('usd').textContent=d.netUsd>=1?'~$'+Math.round(d.netUsd)+' this week (estimate)':'';
   document.getElementById('say').textContent=(d.say||'').toLowerCase();
   document.getElementById('recent').textContent=d.recent||'';

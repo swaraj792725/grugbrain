@@ -134,6 +134,82 @@ export function pulse(buckets: number[], frame: number): string {
     .join('');
 }
 
+const ESC_AT = /\x1b\[[0-9;?]*[A-Za-z]/y;
+
+/** Columns a code point takes: emoji and East Asian wide characters take two. */
+function cols(cp: number): number {
+  return cp >= 0x1f000 || (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xff60) ? 2 : 1;
+}
+
+/** Width on screen: escape codes take none. */
+export function visibleWidth(s: string): number {
+  let n = 0;
+  for (const ch of s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')) n += cols(ch.codePointAt(0)!);
+  return n;
+}
+
+/** Cut to `width` visible columns. Escape codes stay whole, and a cut line is reset so its colour does not run on. */
+export function clip(line: string, width: number): string {
+  const s = line.replace(/[\r\n\t]/g, ' ');
+  if (visibleWidth(s) <= width) return s;
+  let out = '';
+  let n = 0;
+  let coloured = false;
+  for (let i = 0; i < s.length; ) {
+    ESC_AT.lastIndex = i;
+    const esc = ESC_AT.exec(s);
+    if (esc) {
+      out += esc[0];
+      coloured = true;
+      i += esc[0].length;
+      continue;
+    }
+    const cp = s.codePointAt(i)!;
+    if (n + cols(cp) > width) break;
+    n += cols(cp);
+    const ch = String.fromCodePoint(cp);
+    out += ch;
+    i += ch.length;
+  }
+  return coloured ? out + '\x1b[0m' : out;
+}
+
+/** Word-wrap prose so nothing is lost; follow-on lines are indented, and a colour carries over the break. */
+export function wrap(line: string, width: number, indent?: number): string[] {
+  const text = line.replace(/[\r\n\t]/g, ' ');
+  if (visibleWidth(text) <= width) return [text];
+  const lead = text.length - text.replace(/^ +/, '').length;
+  const pre = ' '.repeat(Math.min(indent ?? lead + 2, Math.floor(width / 2)));
+  const words: string[] = [];
+  // A word longer than a whole line is split, not cut off.
+  for (let w of text.slice(lead).split(' ')) {
+    while (visibleWidth(w) > width - pre.length) {
+      const head = clip(w, width - pre.length).replace(/\x1b\[0m$/, '');
+      if (!head || !w.startsWith(head)) break;
+      words.push(head);
+      w = w.slice(head.length);
+    }
+    words.push(w);
+  }
+  const out: string[] = [];
+  let cur = ' '.repeat(lead);
+  let empty = true;
+  for (const w of words) {
+    if (!empty && visibleWidth(cur) + 1 + visibleWidth(w) > width) {
+      out.push(cur.trimEnd());
+      cur = pre + w;
+    } else cur += (empty ? '' : ' ') + w;
+    empty = false;
+  }
+  out.push(cur.trimEnd());
+  let open = '';
+  return out.map((l) => {
+    const start = open;
+    for (const m of l.matchAll(/\x1b\[([0-9;]*)m/g)) open = m[1] === '' || m[1] === '0' ? '' : open + m[0];
+    return (start && l.startsWith(pre) ? pre + start + l.slice(pre.length) : start + l) + (open ? '\x1b[0m' : '');
+  });
+}
+
 /** Ease a shown number toward its target (count-up animation). */
 export function ease(shown: number, target: number): number {
   const d = target - shown;

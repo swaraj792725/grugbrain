@@ -21,7 +21,7 @@ export const SLIM_TYPES = ['skill_listing', 'agent_listing_delta', 'deferred_too
 /**
  * The attachment's text without the off plugins: their `- plugin:name: ...` skill and agent lines (and any
  * continuation lines), their `mcp__plugin_<p>_*` tool names, their `## plugin:<p>:<server>` instruction blocks (up to
- * the next server heading, `## ` plus one word; inner headings have spaces) and their `plugin:<p>:<server>` names in
+ * the next server heading: `## ` plus one word, `claude.ai <name>` or `plugin:<name>`; other headings are inner ones) and their `plugin:<p>:<server>` names in
  * server lists. Skills grug listed name-only lose their description. Returns the text unchanged when nothing matches.
  */
 export function slimText(text: string, slim: Slim): string {
@@ -30,7 +30,7 @@ export function slimText(text: string, slim: Slim): string {
   const item = off ? new RegExp(`^\\s*- (?:${off}):`) : null
   const tool = off ? new RegExp(`^\\s*mcp__plugin_(?:${off})_`) : null
   const block = off ? new RegExp(`^## plugin:(?:${off}):\\S+\\s*$`) : null
-  const serverHead = /^## \S+\s*$/
+  const serverHead = /^## (?:\S+|claude\.ai .+|plugin:\S.*)\s*$/
   const named = off ? new RegExp(`plugin:(?:${off}):[\\w.-]+(?:, )?`, 'g') : null
   const hidden = new Set(slim.skills)
   const out: string[] = []

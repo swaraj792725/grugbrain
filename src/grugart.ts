@@ -47,6 +47,8 @@ export interface SceneInput {
   idleMs?: number;
   savedPct?: number;
   netUsd?: number;
+  /** The saving is mostly worked out, not measured: say "est.". */
+  estimated?: boolean;
   /** The act the band showed before this one: a change between awake and asleep plays grug's walk once. */
   from?: string;
 }
@@ -85,7 +87,9 @@ export function grugSay(act: GrugAct, s: SceneInput = {}): string {
     case 'sleep': return 'grug nap. zzz';
     case 'work': return 'GRUG WATCH CLAUDE WORK. club ready';
     case 'proud':
-      return s.netUsd && s.netUsd >= 0.01 ? `GRUG SAVE ${usd(s.netUsd)} THIS WEEK. grug strong` : `GRUG SAVE ~${Math.round((s.savedPct ?? 0) * 100)}% THIS WEEK`;
+      return s.netUsd && s.netUsd >= 0.01
+        ? `GRUG SAVE ${usd(s.netUsd)}${s.estimated ? ' est.' : ''} THIS WEEK. grug strong`
+        : `GRUG SAVE ~${Math.round((s.savedPct ?? 0) * 100)}%${s.estimated ? ' est.' : ''} THIS WEEK`;
     default: return 'grug on. grug watching';
   }
 }

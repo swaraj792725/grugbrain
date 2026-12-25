@@ -17,8 +17,10 @@ That's it: one line, straight from GitHub (needs `git`, which every Mac with Xco
 Pin an exact release instead:
 
 ```bash
-npx --yes --package=https://github.com/swaraj792725/grugbrain/releases/download/v2.2.0/grugbrain-2.2.0.tgz grugbrain install
+npx --yes --package=https://github.com/swaraj792725/grugbrain/releases/download/vX.Y.Z/grugbrain-X.Y.Z.tgz grugbrain install
 ```
+
+Put a real version in place of `X.Y.Z` (pick a tag from [Releases](https://github.com/swaraj792725/grugbrain/releases)).
 
 > From npm (`npm install -g grugbrain && grug install`) once the package is live on npmjs.com; until then the npm registry answers 404.
 
@@ -173,10 +175,10 @@ grug only write in `MyVault/grugbrain/` and only delete files grug made (they ca
 grug dash
 ```
 
-Live, animated TUI (redraws every 120 ms, reloads data every 2 s; the header shows a spinner and "synced Ns ago"). Keys `1`-`5` switch tabs.
+Live, animated TUI (redraws every 120 ms, reloads data every 2 s; the header shows a spinner and "synced Ns ago"). Keys `1`-`5` switch tabs, up/down scroll a tab taller than the terminal.
 
 - **1 Overview**: the headline, **"grug saved ~N% of your bill"**, counting up in big digits, next to a rotating donut chart of where the savings come from. Below it a live pulse of recent activity (new events flash "just now"), measured spend and cache numbers, the 14-day sparkline and the monthly projection.
-- **2 Savings**: the donut with legend, each saver with tokens and count (output trimming, per-command install/build rules, test summaries, compact JSON, read guards and outlines, media, handoff), grug's own costs, and the user-side optimisations shown in the Claude app.
+- **2 Savings**: the donut with legend, each saver with tokens and count (output trimming, per-command install/build rules, test summaries, compact JSON, read guards and outlines, media, handoff), grug's own costs, and what runs inside Claude Code (status line, /clear and cache notices).
 - **3 Activity**: live log of every action (trim, command rules, JSON, guard, cache, brief, recall, fold...).
 - **4 Memory**: projects, sessions, digests, notes, hot files, graph + vault paths (`g` opens graph).
 - **5 Advice**: what grug *would* do but cannot do alone: low cache hit rate, too much top-tier model spend, terse mode, broken install.
@@ -199,7 +201,7 @@ tip: ask Grep first, then Read with offset/limit · saved ~4%
 
 - Priority: cache gone cold or about to expire, then context far over the limit (red), then over the limit (yellow `/clear at the end of this task`), then a rotating tip. `saved ~N%` is always shown.
 - **Honest note:** Claude Code draws the status line *below* the input box, not above it. It cannot be placed above. The in-chat notices (context alert, idle alert, new-task hint) still appear in the conversation as before.
-- **Always-on panel (2.14):** a second row with a moving pulse while Claude works, a **savings bar**, a **context bar** against the /clear limit, and the latest grug action. It redraws every 2 s (`statusLine.refreshSeconds`, Claude Code `refreshInterval`). Hide it: `statusLine.panel false`.
+- **Always-on panel (2.14):** a second row with a moving pulse while Claude works, a **savings bar**, a **context bar** against the /clear limit, and the latest grug action. It redraws on Claude Code events and every 30 s (`statusLine.refreshSeconds`, Claude Code `refreshInterval`). Hide it: `statusLine.panel false`.
 - Toggle: `grug config set statusLine.enabled false`. Wrap your own: `statusLine.wrap "<command>"`. Tips off: `statusLine.tips false`. `grug doctor` shows whether it is installed.
 
 ### grug above the prompt (desktop app)
@@ -227,22 +229,6 @@ The desktop Code tab draws no status line, so grug ships a small Claude Code plu
 
 Numbers refresh every 15 s while Claude works, every 2 min when idle. The terminal `claude` draws no pictures and already has grug's status line, so the stage shows only in the app. Turn the plugin off: `grug config set appPlugin.enabled false`. After `grug update`, open a new session to see it.
 
---- | --- |
-| trimmed noisy output | `🧔🦴   ≋≋≋` → `🧔  💥 ≋` → `🧔🦴   ✓` SMASH NOISE |
-| recalled memory / history | `🧔⛏  ▄▂▁` → `🧔✨ 💎` DIG MEMORY |
-| held back a re-read | `🧔🛡  📄` → `🧔✋  📄` NO RE-READ |
-| used the code map | `🧔📜 ·─·─·` → `🧔📜 ✓` DRAW MAP |
-| saved a handoff / moved the window | `🧔📦···` → `···🧔📦` CARRY NOTES |
-| ran the check | `🧔🔍  ▢` → `🧔   ✅` CHECK WORK |
-| shrank an image | `🧔🦴 ⬛` → `🧔🦴 ·` SHRINK PIC |
-| sent a cheap subagent | `🧔👉🧒` → `🧔👋   💨` SEND HELPER |
-| context too big / cache went cold | `🧔‼ 📚📚📚` CHAT TOO BIG / `🧔💨🔥 ❄❄` CACHE COLD |
-| nothing, Claude working | `🧔🦴 ···` → `🧔👀 ···` WATCH CLAUDE |
-| nothing for 20+ min | `🛌 zZz` nap |
-| nothing, money saved | `🧔💰✨` SAVE $N |
-
-grug changes pose every 0.45 s; it is a text entry, so it costs no tokens and no process (numbers refresh every 15 s while Claude works, every 2 min when idle). Turn the plugin off: `grug config set appPlugin.enabled false`. After `grug update`, open a new session to see it.
-
 ---
 
 ## grug quiet noisy commands
@@ -260,7 +246,7 @@ grug changes pose every 0.45 s; it is a text entry, so it costs no tokens and no
 grug bench --model sonnet --runs 3 --yes
 ```
 
-Makes small real repos (failing test to fix, needle in huge log, value hidden in multi-file repo, re-read trap), runs `claude -p` on each with grug **off** (hooks disabled, proxy raw pass-through) and **on**. Warm-up first + alternating order so prompt cache timing can't fake savings. Every task graded by a real check (tests pass / exact answer).
+Makes small real repos (failing test to fix, needle in huge log, value hidden in multi-file repo, re-read trap), runs `claude -p` on each with grug **off** (hooks disabled, proxy raw pass-through) and **on**. Warm-up first + alternating order so prompt cache timing can't fake savings. Every task graded by a real check (tests pass / exact answer). Cost and tokens count only runs that finished in both arms; a failed or timed-out run is listed as excluded, not as $0.
 
 Real run (Claude Code 2.1.284, Haiku 4.5, 4 tasks × 2 runs × 2 arms, warm cache both arms):
 
@@ -272,11 +258,11 @@ Real run (Claude Code 2.1.284, Haiku 4.5, 4 tasks × 2 runs × 2 arms, warm cach
 | reread-config | re-read | 2/2 → 2/2 | $0.102 → $0.103 (same) | 37.0k → 37.3k |
 | **total** | | **8/8 → 8/8** | **$0.318 → $0.282 (−11%)** | **−20%** |
 
-Test one grug feature instead of all of grug: `--compare key=value,...` runs grug in both arms, the baseline with those config overrides (for example `grug bench --compare graphContext.enabled=false --tasks find-threshold --runs 3 --yes` asks whether the code map pays for itself). The overrides apply only to the bench sessions (env `GRUG_SET`), never to your saved config.
+Test one grug feature instead of all of grug: `--compare key=value,...` runs grug in both arms, the baseline with those config overrides (for example `grug bench --compare graphContext.enabled=false --tasks find-threshold --runs 3 --yes` asks whether the code map pays for itself). The overrides apply only to the bench sessions (env `GRUG_SET`), never to your saved config. `proxy.*`, `port` and `upstream` are refused: the running proxy reads its own config.
 
 Long sessions: `grug bench --tasks long-session --runs 3 --yes` runs one session of 6 prompts in a row (explain, add a feature, fix tests, change a config value that is also hard-coded, rename a function, add tests) in a 25-file repo, graded at the end by a check Claude never sees. About $2 per session on Sonnet, so it only runs when named. Measured (Sonnet, 3 runs per arm): same quality 3/3 vs 3/3, $5.93 vs $6.40 (7% less; about 3% without the costliest baseline run), 91 turns vs 112. That run found grug re-sending its start context on every resume, fixed in 2.28.0.
 
-Grug read it straight: big win where output is noisy (tests, builds, logs), no loss anywhere, no magic where Claude Code already efficient. Most of each small task's cost is Claude Code's own ~35k-token system prompt, already cached. Bench spends real usage, so it asks for `--yes`; use `--runs 3+` for your own numbers.
+Grug read it straight: big win on the failing-test task; the log, navigation and re-read tasks came out the same, no loss anywhere, no magic where Claude Code already efficient. Most of each small task's cost is Claude Code's own ~35k-token system prompt, already cached. Bench spends real usage, so it asks for `--yes`; use `--runs 3+` for your own numbers.
 
 ## grug carry messages (Claude chat ↔ Code sessions)
 
@@ -384,7 +370,7 @@ grug statusline                 status line text (called by Claude Code, reads s
 Small context still need good memory, or quality drop. So grug feed Claude the right bit at the right time. All automatic, hooks fail open and stay fast.
 
 - **auto-recall**: every prompt, grug search memory notes, code graph, and old conversations. Only clear matches go in, max **800 token**, labelled "possibly relevant, verify before relying". Memory first (decisions, root causes, your rules), then code spots, then old-session excerpts. "ok", "yes", short prompts: grug say nothing. Same thing never twice in a session. Current session never searched (already in context).
-- **graph-first code**: session start give Claude a small repo map (~600 token) and say: find with `search` / `repo_map` / `outline`, read with `read_symbol` / `read_lines`, full-file Read last. Per prompt grug also name the few files and symbols that match, with line ranges. No bodies.
+- **graph-first code**: session start give Claude a small repo map (~600 token) and say: Grep for the symbol, then Read with offset/limit, full-file Read last. Per prompt grug also name the few files and symbols that match, with line ranges. No bodies.
 - **better history search**: rare words count more (BM25-style), your asks and decisions count more, parsed transcripts cached by mtime.
 - **grug take notes by himself**: when session compact or end, grug pull decisions, root causes, your "always/never" rules, and commands that worked from transcript. No AI call. Secrets skipped. Merge, decay, cap 60 per project: no pile-up.
 - **session budget**: everything grug inject stay in context and get re-read each reply. So recall has total budget per session (2500 token). Budget fill up, bar go up. Budget gone, grug quiet. Compaction reset it.
@@ -449,9 +435,10 @@ grug config set taskBoundary.enabled false     # no new-task /clear suggestions
 | `proxy.autoCache` | `true` | add cache breakpoints when client set none |
 | `proxy.trimToolResults` | `true` | trim giant tool output |
 | `proxy.dedupeReads` | `true` | replace repeated identical tool outputs |
-| `proxy.trimThresholdChars` | `24000` | trim only above this |
+| `proxy.trimThresholdChars` | `9000` | trim command output only above this |
+| `proxy.trimContentChars` | `24000` | same, for commands whose output is the point (`cat`, `sed -n`, `grep`, `git diff`) |
 | `readGuard.enabled` / `maxBytes` | `true` / `60000` | redirect full reads of bigger files |
-| `rereadGuard.enabled` / `windowMinutes` | `true` / `45` | skip unchanged re-reads (once) |
+| `rereadGuard.enabled` / `windowMinutes` | `false` / `45` | skip unchanged re-reads (once); turn on for Claude Code older than 2.1 |
 | `testSummary.enabled` / `minChars` | `true` / `3000` | collapse test/build output |
 | `updateCheck` | `true` | GitHub release check every 6h, notify only |
 | `contextAlert.enabled` / `firstTokens` | `true` / `150000` | one-line notice when context passes 150k, 300k, 600k… |
@@ -483,7 +470,7 @@ grug config set taskBoundary.enabled false     # no new-task /clear suggestions
 | `graphContext.enabled` / `mapTokens` | `true` / `600` | repo map at session start + code hints per prompt |
 | `commandRules.enabled` / `minChars` | `true` / `1500` | drop install/build progress lines |
 | `commandRules.json` / `jsonMinChars` / `mcp` | `true` / `12000` / `true` | compact big JSON; same rules for MCP results |
-| `statusLine.panel` / `refreshSeconds` | `true` / `2` | animated second row with savings + context bars; redraw interval |
+| `statusLine.panel` / `refreshSeconds` | `true` / `30` | animated second row with savings + context bars; redraw interval |
 | `statusLine.enabled` / `tips` / `wrap` | `true` / `true` / `''` | Claude Code status line: /clear and cache notices, saved %, your own line |
 | `memory.enabled` | `true` | memory capture + brief + recall |
 | `memory.briefTokens` / `recallTokens` | `700` / `250` | hard budgets |
@@ -498,12 +485,12 @@ grug config set taskBoundary.enabled false     # no new-task /clear suggestions
 
 - Every release = git tag `vX.Y.Z` + GitHub Release with installable tarball + notes from `CHANGELOG.md`.
 - `grug update` installs the newest release (`grug update --check` only looks). The background service checks GitHub every 6 hours; when a new version exists, `grug dash`, `grug doctor` and a one-line notice at the start of each Claude Code session tell you. Grug never installs on its own.
-- Install exact version:
+- Install exact version (pick a tag from [Releases](https://github.com/swaraj792725/grugbrain/releases)):
 
 ```bash
-npx --yes github:swaraj792725/grugbrain#v2.2.0 install        # a release tag
-npx --yes --package=https://github.com/swaraj792725/grugbrain/releases/download/v2.2.0/grugbrain-2.2.0.tgz grugbrain install   # the release file
-npm install -g grugbrain@2.2.0 && grug install                 # npm, once published there
+npx --yes github:swaraj792725/grugbrain#vX.Y.Z install        # a release tag
+npx --yes --package=https://github.com/swaraj792725/grugbrain/releases/download/vX.Y.Z/grugbrain-X.Y.Z.tgz grugbrain install   # the release file
+npm install -g grugbrain@X.Y.Z && grug install                 # npm, once published there
 ```
 
 Maintainer: `npm run release:patch` (or `release:minor`), add a `## x.y.z` section to `CHANGELOG.md`, merge to `main`. Workflow `release.yml` tag, build, test, attach tarball, create GitHub Release, and publish to npm if `NPM_TOKEN` secret exist.

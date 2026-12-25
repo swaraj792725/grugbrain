@@ -2279,7 +2279,7 @@ describe('savings headline, visuals, status line', () => {
     const sv = strip(renderOnce({ tab: 1 } as any, 160, 80));
     expect(sv).toMatch(/install\/build noise dropped\s+~800 tok/);
     expect(sv).toMatch(/compacted big JSON results\s+~2000 tok/);
-    expect(sv).toContain('IN THE CLAUDE APP');
+    expect(sv).toContain('IN CLAUDE CODE');
   });
 
   it('status line: clear notice, cache timer, tips, and never throws', async () => {

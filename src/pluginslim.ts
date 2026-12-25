@@ -22,7 +22,8 @@ export interface PluginRow extends InstalledPlugin {
   uses: number;
   /** Rough tokens this plugin adds to the start of a session (listings, tool names, notices), largest seen. */
   tokens: number;
-  status: 'used' | 'disable' | 'new' | 'unseen' | 'off' | 'off-by-grug';
+  /** `kept`: grug turned it off and the user turned it back on. */
+  status: 'used' | 'disable' | 'new' | 'unseen' | 'off' | 'off-by-grug' | 'kept';
 }
 
 export interface PluginPlan {
@@ -189,6 +190,8 @@ export function planPlugins(opts: { days?: number; minObservedDays?: number } = 
   const rows: PluginRow[] = installed.map((p) => {
     const row = { ...p, uses: uses[p.name] || 0, tokens: Math.round((cost[p.name] || 0) / 4) };
     if (enabled[p.key] === false) return { ...row, status: p.key in state.plugins ? 'off-by-grug' : 'off' };
+    // the user's answer to an earlier slim: no new evidence may overrule it
+    if (state.kept.includes(p.key) || (p.key in state.plugins && enabled[p.key] === true)) return { ...row, status: 'kept' };
     if (row.uses) return { ...row, status: 'used' };
     if (firstSeen[p.name] === undefined) return { ...row, status: 'unseen' };
     if (firstSeen[p.name] > Date.now() - minObserved * 864e5 || observedDays < minObserved) return { ...row, status: 'new' };
@@ -212,16 +215,25 @@ function writeEnabled(change: (o: Record<string, unknown>) => void): { ok: boole
   return { ok: true, message: `Updated ${file}${bak ? ` (backup: ${path.basename(bak)})` : ''}. New sessions use it.` };
 }
 
-/** Turn off the planned plugins, remembering what each setting was. */
-export function applyPlugins(plan: Pick<PluginPlan, 'disable'>): { ok: boolean; message: string } {
-  const prev = { ...loadSlimState().plugins };
-  const res = writeEnabled((o) => {
-    for (const p of plan.disable) {
-      if (!(p.key in prev)) prev[p.key] = typeof o[p.key] === 'boolean' ? (o[p.key] as boolean) : null;
-      o[p.key] = false;
+/** Turn off the planned plugins, remembering what each setting was. Ones the user turned back on move to `kept`. */
+export function applyPlugins(plan: Pick<PluginPlan, 'disable'> & Partial<Pick<PluginPlan, 'plugins'>>): { ok: boolean; message: string } {
+  const state = loadSlimState();
+  const prev = { ...state.plugins };
+  const kept = new Set(state.kept);
+  for (const p of plan.plugins || [])
+    if (p.status === 'kept') {
+      kept.add(p.key);
+      delete prev[p.key]; // theirs now: undo and doctor --fix leave it alone
     }
-  });
-  if (res.ok) saveSlimState({ plugins: prev });
+  const res = plan.disable.length
+    ? writeEnabled((o) => {
+        for (const p of plan.disable) {
+          if (!(p.key in prev)) prev[p.key] = typeof o[p.key] === 'boolean' ? (o[p.key] as boolean) : null;
+          o[p.key] = false;
+        }
+      })
+    : { ok: true, message: 'Nothing to turn off.' };
+  if (res.ok) saveSlimState({ plugins: prev, kept: [...kept] });
   return res;
 }
 

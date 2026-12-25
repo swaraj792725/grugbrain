@@ -5,7 +5,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { loadConfig, paths, setConfigValue, VERSION } from './config.js';
+import { configError, loadConfig, paths, readJson, setConfigValue, VERSION, writeFileAtomic } from './config.js';
 import { cavemanCompress } from './compress/caveman.js';
 import { repoMap } from './compress/repomap.js';
 import { skeletonize } from './compress/skeleton.js';
@@ -25,7 +25,7 @@ import { estimateTokens } from './tokens.js';
 const argv = process.argv.slice(2).filter((a) => a !== '--from=grugbrain');
 const flags = new Set(argv.filter((a) => a.startsWith('--')));
 // Flags that take a value: `--dir path` must not leak `path` into the positional words.
-const VALUE_FLAGS = new Set(['--dir', '--port', '--budget', '--model', '--runs', '--tasks', '--days']);
+const VALUE_FLAGS = new Set(['--dir', '--port', '--budget', '--model', '--runs', '--tasks', '--days', '--sid']);
 const pos = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(argv[i - 1])));
 const cmd = pos[0] || 'help';
 
@@ -46,11 +46,20 @@ async function readAllStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** Print, then exit once the pipe has taken it all: process.exit() right after write() cuts a pipe at 64 KB on macOS. */
+function emit(s: string, code = 0): Promise<never> {
+  process.stdout.on('error', () => process.exit(code)); // the reader went away (EPIPE)
+  if (s) process.stdout.write(s, () => process.exit(code));
+  else process.exit(code);
+  return new Promise<never>(() => {});
+}
+
 const HELP = `
 🪨 grugbrain v${VERSION}: grug make Claude use few token.
 
   grug install [--no-proxy] [--no-desktop] [--no-code] [--no-service] [--no-platforms]
-                                  one-time setup; then grug works alone forever
+                                  one-time setup; then grug works alone forever. A part left out stays out
+                                  on later installs: --proxy, --desktop, --code, --service, --platforms add it back
   grug dash [--once]              live TUI dashboard: what grug did, what it would do
   grug doctor [--fix]             check everything, say how to fix (--fix: remove broken leftovers of uninstalled tools, put back lost slim settings)
   grug uninstall [--purge]        remove from Claude Code/Desktop (keeps memory unless --purge)
@@ -92,17 +101,15 @@ async function main() {
   switch (cmd) {
     case 'install': {
       console.log('🪨 grug install. grug set up once, then grug work alone.\n');
-      const steps = install({
-        code: !flags.has('--no-code'),
-        desktop: !flags.has('--no-desktop'),
-        proxy: !flags.has('--no-proxy'),
-        service: !flags.has('--no-service'),
-        platforms: !flags.has('--no-platforms')
-      });
+      // neither flag: undefined, so install() keeps what the last install chose
+      const opt = (n: string) => (flags.has(`--no-${n}`) ? false : flags.has(`--${n}`) ? true : undefined);
+      const steps = install({ code: opt('code'), desktop: opt('desktop'), proxy: opt('proxy'), service: opt('service'), platforms: opt('platforms') });
       printSteps(steps);
       if (!steps[0].ok) process.exit(1);
       const cfg = loadConfig();
-      if (!(await proxyHealth(cfg.port, 400))) spawnDetached(['daemon']);
+      // a service that was just (re)started brings the daemon itself: a second one would only race it for the port
+      const service = steps.some((s) => s.target === 'service' && s.ok);
+      if (!service && !(await proxyHealth(cfg.port, 400))) spawnDetached(['daemon']);
       const up = await waitForProxy(cfg.port, 5000);
       console.log(`\n${up ? '✅' : '⚠️ '} proxy            ${up ? `running on http://127.0.0.1:${cfg.port}` : 'not answering yet: run `grug doctor`'}`);
       console.log('\nDone. Restart Claude Code / Claude Desktop once. Watch grug work: grug dash');
@@ -119,6 +126,8 @@ async function main() {
       const up = await proxyHealth(cfg.port);
       const ok = (b: boolean) => (b ? '✅' : '❌');
       console.log(`🪨 grugbrain v${VERSION}  (data: ${paths.home()})\n`);
+      const broken = configError();
+      if (broken) console.log(`❌ ${paths.config()} is not valid JSON (${broken}): grug runs on defaults until it is fixed`);
       console.log(`${ok(h.appInstalled)} runtime copied to ${paths.app()}`);
       console.log(`${ok(h.nodeExists)} node binary still exists`);
       console.log(`${ok(h.hooks)} Claude Code hooks in ${h.settingsPath}`);
@@ -323,6 +332,9 @@ async function main() {
       }
       console.log(`${ok(h.codeMcp)} Claude Code MCP server`);
       console.log(`${ok(h.desktopMcp)} Claude Desktop MCP server (${h.desktopPath})`);
+      const inst = readJson<any>(path.join(paths.home(), 'install.json'));
+      if (inst.ok && inst.value?.options?.desktop === false)
+        console.log('➖ Claude chat tools left out (a saved install choice): `grug install --desktop` adds them');
       console.log(`${h.service !== 'none' ? '✅' : '➖'} background service: ${h.service}`);
       console.log(`${h.command === 'missing' ? '❌' : '✅'} \`grug\` command ${h.command === 'on-path' ? 'on PATH' : h.command === 'rc' ? 'added to shell startup (open a new terminal)' : 'not on PATH (re-run install)'}`);
       {
@@ -346,6 +358,16 @@ async function main() {
       }
       const upOk = await reachable(cfg.upstream);
       console.log(`${upOk ? '✅' : '❌'} upstream ${cfg.upstream} ${upOk ? 'reachable' : 'NOT reachable (Claude Code requests will fail until it is up)'}`);
+      if (!upOk && /^http:\/\/127\.0\.0\.1:\d+\/?$/.test(cfg.upstream))
+        console.log('   → upstream is a local gateway and nothing answers there: start it, or `grug config set upstream https://api.anthropic.com`');
+      {
+        // typecheck.ts keeps a project whose check ran too long out of the post-edit check for a day
+        const marks = readJson<any>(path.join(paths.home(), 'typecheck-slow.json'));
+        const slow = Object.entries<any>((marks.ok && marks.value) || {})
+          .filter(([, e]) => Date.now() - (e?.slowAt || 0) < 86400000)
+          .map(([p]) => path.basename(p));
+        if (cfg.quality.typeCheck && slow.length) console.log(`ℹ️  type check paused for a day (too slow): ${slow.join(', ')}`);
+      }
       console.log('');
       for (const a of advice(!!up)) console.log(`${a.level === 'fix' ? '🔧' : a.level === 'save' ? '💰' : 'ℹ️ '} ${a.text}${a.cmd ? `\n     → ${a.cmd}` : ''}`);
       break;
@@ -358,7 +380,7 @@ async function main() {
       break;
 
     case 'daemon':
-      await runDaemon();
+      await runDaemon({ service: flags.has('--service') });
       break;
 
     case 'proxy': {
@@ -381,8 +403,7 @@ async function main() {
       } catch {
         out = null; // never break Claude Code
       }
-      if (out) process.stdout.write(JSON.stringify(out));
-      process.exit(0);
+      return emit(out ? JSON.stringify(out) : '');
     }
 
     case 'hook-ag':
@@ -396,8 +417,7 @@ async function main() {
         out = null; // never break the app
       }
       // Antigravity: no output at all means "no opinion" (an empty object would deny a tool).
-      if (out) process.stdout.write(JSON.stringify(out));
-      process.exit(0);
+      return emit(out ? JSON.stringify(out) : '');
     }
 
     case 'exec': {
@@ -424,13 +444,14 @@ async function main() {
     }
 
     case 'statusline': {
+      let line = '';
       try {
         const { renderStatusLine } = await import('./statusline.js');
-        process.stdout.write(renderStatusLine(await readStdinText()));
+        line = renderStatusLine(await readStdinText());
       } catch {
         /* never break the status line */
       }
-      process.exit(0);
+      return emit(line);
     }
 
     case 'live-ping': {
@@ -461,26 +482,31 @@ async function main() {
     }
 
     case 'app-slim': {
+      let out = '{"plugins":[],"skills":[]}';
       try {
         const { appSlim } = await import('./appslim.js');
-        process.stdout.write(JSON.stringify(appSlim()));
+        out = JSON.stringify(appSlim());
       } catch {
-        process.stdout.write('{"plugins":[],"skills":[]}');
+        /* nothing hidden */
       }
-      process.exit(0);
+      return emit(out);
     }
 
     case 'app-status': {
+      let out = '{}';
       try {
         const { appStatus } = await import('./statusline.js');
-        const { latestTranscript } = await import('./ctxbreak.js');
+        const { latestTranscript, transcriptFor } = await import('./ctxbreak.js');
         const fi = process.argv.indexOf('--from');
         const from = fi > 0 ? process.argv[fi + 1] : undefined;
-        process.stdout.write(JSON.stringify(appStatus(latestTranscript(process.cwd()) || undefined, Date.now(), process.argv.includes('--busy'), from, process.argv.includes('--start'))));
+        // With a session id, only that session's transcript: the newest one in the folder can be a neighbour's.
+        const sid = flagValue('sid');
+        const t = sid ? transcriptFor(sid, process.cwd()) : latestTranscript(process.cwd());
+        out = JSON.stringify(appStatus(t || undefined, Date.now(), process.argv.includes('--busy'), from, process.argv.includes('--start')));
       } catch {
-        process.stdout.write('{}');
+        /* the plugin shows nothing */
       }
-      process.exit(0);
+      return emit(out);
     }
 
     case 'maintain': {
@@ -566,10 +592,11 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
         const plan = planPlugins({ days, minObservedDays: flags.has('--include-new') ? 0 : 7 });
         const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
         console.log(`🪨 plugins: ${plan.plugins.length} installed (${plan.transcripts} transcripts, ${plan.observedDays} day(s) of history, uses counted over ${days} days)`);
-        const label = { used: 'keep (used)', disable: 'turn off (never used)', new: 'keep (too new to judge)', unseen: 'keep (never loaded)', off: 'off (by you)', 'off-by-grug': 'off (by grug)' };
+        const label = { kept: 'keep (you turned it back on)', used: 'keep (used)', disable: 'turn off (never used)', new: 'keep (too new to judge)', unseen: 'keep (never loaded)', off: 'off (by you)', 'off-by-grug': 'off (by grug)' };
         for (const p of [...plan.plugins].sort((a, b) => b.tokens - a.tokens))
           console.log(`  ${p.key.padEnd(34)}${String(p.uses).padStart(5)} uses  ~${k(p.tokens).padStart(5)} tokens/session  ${label[p.status]}`);
         if (!plan.disable.length) {
+          if (flags.has('--apply') && plan.plugins.some((p) => p.status === 'kept')) applyPlugins(plan); // records the choice
           console.log('  nothing to turn off (plugins first seen under 7 days ago wait; --include-new skips the wait).');
           break;
         }
@@ -624,10 +651,15 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
       // Background refresh started by SessionStart: code graph + parsed-history caches.
       const dir = path.resolve(pos[1] || process.cwd());
       const cfg = loadConfig();
-      const { buildGraphIndex, isCodeProject } = await import('./graph.js');
+      const { buildGraphIndex, isCodeProject, loadGraphIndex, STALE_MS } = await import('./graph.js');
       const { warmHistory } = await import('./history.js');
       let files = 0;
-      if (cfg.graphContext.enabled && isCodeProject(dir)) files = buildGraphIndex(dir)?.files.length || 0;
+      if (cfg.graphContext.enabled && isCodeProject(dir)) {
+        // --graph follows an edit; a session start can use an index built minutes ago (a scan reads the whole repo).
+        const old = flags.has('--graph') ? null : loadGraphIndex(dir);
+        const g = old && Date.now() - old.built < STALE_MS ? old : buildGraphIndex(dir);
+        files = g?.files.length || 0;
+      }
       const items = cfg.autoRecall.enabled && !flags.has('--graph') ? warmHistory(dir) : 0;
       if (!process.env.GRUG_QUIET) console.log(`warm: ${files} files in code graph, ${items} history items cached for ${dir}`);
       break;
@@ -679,11 +711,13 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
       const text = pos.slice(1).join(' ');
       if (!text) throw new Error('usage: grug remember <text>');
       const dir = path.resolve(flagValue('dir') || process.cwd());
-      withMemoryLock(() => {
+      const saved = withMemoryLock(() => {
         const db = loadMemory();
         addNote(db, projectKey(dir), text, Date.now(), { pinned: true });
         saveMemory(db);
+        return true;
       });
+      if (saved === null) throw new Error('memory is busy, note not saved, try again');
       console.log(`📌 remembered for ${path.basename(dir)}`);
       break;
     }
@@ -720,6 +754,15 @@ grug install sets up every app it finds; grug platforms --apply redoes just this
         if (!pos[2] || pos[3] === undefined) throw new Error('usage: grug config set <key> <value>');
         setConfigValue(pos[2], pos.slice(3).join(' '));
         console.log(`set ${pos[2]} = ${pos.slice(3).join(' ')}`);
+        if (pos[2] === 'bridge.enabled') {
+          // the app plugin learns of the bridge from its grug.json, written at install
+          const file = path.join(pluginDir(), 'grug.json');
+          const j = readJson<any>(file);
+          if (j.ok && j.value) {
+            const { bridgeDir } = await import('./bridge.js');
+            writeFileAtomic(file, JSON.stringify({ ...j.value, bridge: loadConfig().bridge.enabled ? bridgeDir() : '' }) + '\n');
+          }
+        }
         if (/^(autoCompact|routing)\./.test(pos[2])) {
           const { applyTuningNow } = await import('./install.js');
           printSteps([applyTuningNow()]);

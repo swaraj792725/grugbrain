@@ -12,10 +12,11 @@ import { terseStyle } from './compress/caveman.js';
 import { trimToolOutput } from './compress/trim.js';
 import { summarizeTestOutput } from './compress/testsum.js';
 import { applyCommandRules } from './compress/cmdrules.js';
+import { onlyContent, readsData } from './compress/cmdkind.js';
 import { compactJson } from './compress/jsoncompact.js';
 import { buildBrief, recall } from './memory/brief.js';
 import { maintainDue, withMemoryLock } from './memory/maintain.js';
-import { addNote, appendBuffer, BufferEvent, loadMemory, projectKey, readBuffer, saveMemory } from './memory/store.js';
+import { addNote, appendBuffer, BufferEvent, loadMemory, parseRemember, projectKey, readBuffer, saveMemory } from './memory/store.js';
 import { recordActivity } from './stats.js';
 import { appSummaryLine, statusLineShown } from './statusline.js';
 import { estimateTokens } from './tokens.js';
@@ -44,6 +45,7 @@ import { BATCH_RULE, batchNudge } from './batching.js';
 import { lightAgentModel } from './routing.js';
 import { startBlocksInContext } from './resume.js';
 import { stripPrivate } from './privacy.js';
+import { isSynthetic } from './synthetic.js';
 import { dangerReason, dangerText } from './danger.js';
 import { proofCheck } from './proof.js';
 import { recordReplies } from './bridge.js';
@@ -70,6 +72,8 @@ export interface HookInput {
 type HookOutput = Record<string, any> | null;
 
 const TEXT_READ_SKIP = /\.(png|jpe?g|gif|webp|pdf|ipynb|svg|ico|bmp|tiff?)$/i;
+/** The Read tool returns at most about this much per call, so a skipped read never saved more. */
+const MAX_READ_TOKENS = 25_000;
 
 export async function runHook(event: string, input: HookInput): Promise<HookOutput> {
   // A/B switch used by `grug bench` (and handy for debugging): hooks become no-ops.
@@ -99,14 +103,16 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       if (input.source === 'compact' || input.source === 'clear') appendBuffer(sid, { t: 'compact', ts: now });
       if (tossed) return null;
       ensureDaemon();
-      // On resume, grug's start blocks are usually still in the conversation: do not send them twice.
-      const present = input.source === 'resume' ? startBlocksInContext(input.transcript_path) : new Set<string>();
+      // A resume or fork brings the whole conversation back: grug's start blocks are usually still in it (do not send them
+      // twice), and it needs no handoff (another session's would switch the task, and be used up).
+      const broughtBack = input.source === 'resume' || input.source === 'fork';
+      const present = broughtBack ? startBlocksInContext(input.transcript_path) : new Set<string>();
       const parts: string[] = [];
       const style = present.has('style') ? '' : terseStyle(cfg.terse);
       if (style) parts.push(style);
       if (cfg.batching.rule && !present.has('batch')) parts.push(BATCH_RULE);
       let handedOff = false;
-      if (cfg.handoff.enabled) {
+      if (cfg.handoff.enabled && !broughtBack) {
         const h = takeHandoff(projectKey(cwd), sid, cfg.handoff.maxAgeHours, input.source === 'compact');
         if (h) {
           parts.push(handoffText(h));
@@ -157,7 +163,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       // Shown to the user only (not sent to Claude, costs no tokens).
       const upd = cachedUpdate();
       const updMsg = upd?.newer ? `🪨 grugbrain ${upd.latest} is available (you have ${upd.current}). Run in a terminal: grug update` : undefined;
-      const sum = cfg.appSummary.enabled && input.source !== 'compact' && !statusLineShown(cfg) ? appSummaryLine(input.transcript_path) : undefined;
+      const sum = cfg.appSummary.enabled && input.source !== 'compact' && !statusLineShown(cfg) && !bandShown() ? appSummaryLine(input.transcript_path) : undefined;
       const systemMessage = [sum, updMsg].filter(Boolean).join('\n') || undefined;
       if (!parts.length) return systemMessage ? { systemMessage } : null;
       return { ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: parts.join('\n\n') } };
@@ -165,6 +171,11 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
 
     case 'user-prompt': {
       const prompt = input.prompt || '';
+      // Task notices, other sessions' messages, CI events: nobody typed these. They open a turn, nothing more.
+      if (isSynthetic(prompt)) {
+        appendBuffer(sid, { t: 'turn', ts: now });
+        return null;
+      }
       const priorEvents = cfg.taskBoundary.enabled ? readBuffer(sid) : [];
       appendBuffer(sid, { t: 'prompt', ts: now, text: stripPrivate(prompt).slice(0, 2000) });
       if (tossed) return null;
@@ -182,19 +193,22 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       const prompts = readBuffer(sid).filter((e) => e.t === 'prompt').length; // includes this one
       const every = Math.max(1, cfg.appSummary.everyPrompts);
       const summary =
-        cfg.appSummary.enabled && (prompts === 1 || prompts % every === 0) && !statusLineShown(cfg) ? appSummaryLine(input.transcript_path, now) : undefined;
+        cfg.appSummary.enabled && (prompts === 1 || prompts % every === 0) && !statusLineShown(cfg) && !bandShown() ? appSummaryLine(input.transcript_path, now) : undefined;
       alert = [alert, summary].filter(Boolean).join('\n') || undefined;
       const done = (extra?: HookOutput): HookOutput => (alert || extra ? { ...(alert ? { systemMessage: alert } : {}), ...(extra || {}) } : null);
       const project = projectKey(cwd);
       if (cfg.memory.enabled) {
-        const m = prompt.match(/^\s*(?:remember|grug remember)\s*[:,-]?\s+(.{8,400})/i);
-        if (m) {
-          withMemoryLock(() => {
+        // Private parts go first: the note's length cap could otherwise cut off the closing tag.
+        const note = parseRemember(stripPrivate(prompt));
+        if (note !== null) {
+          const saved = withMemoryLock(() => {
             const db = loadMemory();
-            addNote(db, project, stripPrivate(m[1]).trim(), now, { pinned: true });
+            addNote(db, project, note, now, { pinned: true });
             saveMemory(db);
+            return true;
           });
-          recordActivity({ kind: 'remember', msg: `Pinned note: ${m[1].slice(0, 80)}`, project: path.basename(cwd) });
+          // Lock busy: the prompt is in the buffer and ingest pins it later, so claim nothing now.
+          if (saved !== null) recordActivity({ kind: 'remember', msg: `Pinned note: ${note.slice(0, 80)}`, project: path.basename(cwd) });
           return done(); // don't recall the note we just wrote
         }
       }
@@ -316,7 +330,17 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
         const fresh = lastRead && now - lastRead.ts < cfg.rereadGuard.windowMinutes * 60000;
         if (lastRead && fresh && !invalidated && !skipped && lastRead.mtime === st.mtimeMs && lastRead.size === st.size) {
           appendBuffer(sid, { t: 'skip', ts: now, key });
-          const est = estimateTokens('x'.repeat(Math.min(st.size, 200_000)));
+          // A ranged repeat would only have cost its range.
+          let chars = Math.min(st.size, 200_000);
+          if (ti.offset !== undefined || ti.limit !== undefined) {
+            try {
+              const from = Math.max(0, (Number(ti.offset) || 1) - 1);
+              chars = fs.readFileSync(file, 'utf8').split('\n').slice(from, from + (Number(ti.limit) || 2000)).join('\n').length;
+            } catch {
+              /* keep the file size */
+            }
+          }
+          const est = Math.min(estimateTokens('x'.repeat(chars)), MAX_READ_TOKENS);
           recordActivity({ kind: 'reread', msg: `Skipped unchanged re-read of ${path.basename(file)}`, tokens: est, project: path.basename(cwd) });
           const mins = Math.max(1, Math.round((now - lastRead.ts) / 60000));
           return {
@@ -348,14 +372,24 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
         /* keep size */
       }
       const est = estimateTokens('x'.repeat(Math.min(wouldRead, 2_000_000)));
-      recordActivity({ kind: 'read-guard', msg: `Redirected full read of ${path.basename(file)} (${Math.round(size / 1024)} KB)`, tokens: Math.max(0, est - 600), project: path.basename(cwd) });
+      // Denied every time, credited once per file while the context holds: a retry saves nothing new.
+      const guardKey = `guard|${path.resolve(file)}`;
+      let credited = false;
+      for (const ev of readBuffer(sid)) {
+        if (ev.t === 'compact') credited = false;
+        else if (ev.t === 'skip' && ev.key === guardKey) credited = true;
+      }
+      if (!credited) {
+        appendBuffer(sid, { t: 'skip', ts: now, key: guardKey });
+        recordActivity({ kind: 'read-guard', msg: `Redirected full read of ${path.basename(file)} (${Math.round(size / 1024)} KB)`, tokens: Math.max(0, Math.min(est, MAX_READ_TOKENS) - 600), project: path.basename(cwd) });
+      }
       return {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason:
             `grugbrain: ${path.basename(file)} is ${Math.round(size / 1024)} KB / ${totalLines || '?'} lines (~${est} tokens for a full read). ` +
-            `Find what you need first (Grep, or the grugbrain outline tool), then Read with offset/limit. ` +
+            `Find what you need first (Grep), then Read with offset/limit. ` +
             `A ranged Read is always allowed.`
         }
       };
@@ -367,6 +401,9 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       const mediaOut = mediaPostTool(cfg, input, sid, now);
       const useKind = tool === 'Read' ? 'read' : tool === 'Grep' ? 'grep' : tool === 'Glob' ? 'glob' : /^mcp__grugbrain__/.test(tool) ? 'grug' : null;
       if (useKind) appendBuffer(sid, { t: 'use', ts: now, k: useKind });
+      // A browser, simulator or test tool is how UI work gets checked: it counts as proof at Stop.
+      if (tool.startsWith('mcp__') && !/^mcp__(grugbrain__|plugin_grugbrain)/.test(tool) && /browser|chrome|simulator|preview|playwright|computer|test/i.test(tool))
+        appendBuffer(sid, { t: 'check', ts: now, tool });
       if (ti.file_path && /^(Read|Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)) {
         appendBuffer(sid, { t: 'file', ts: now, path: ti.file_path, op: tool === 'Read' ? 'read' : 'edit', ...(tool === 'Read' && (ti.offset !== undefined || ti.limit !== undefined) ? { ranged: true } : {}) });
         if (tool === 'Read') {
@@ -431,6 +468,8 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       if (tool !== 'Bash' && tool !== 'Grep' && !(cfg.commandRules.mcp && tool.startsWith('mcp__'))) return withNote(mediaOut);
       const original = toolOutputText(input);
       if (original === null) return withNote(mediaOut);
+      // An image printed as a data URI must arrive whole; grug's own tool results are already sized.
+      if (input.tool_response?.isImage || original.startsWith('data:image/') || /^mcp__(grugbrain__|plugin_grugbrain)/.test(tool)) return withNote(mediaOut);
       const cmd = tool === 'Bash' ? String(ti.command || '') : '';
       const { text, kind, ruleName } = shrinkToolText(cfg, tool, cmd, original, input.scratchpad_dir);
       const removed = original.length - text.length;
@@ -483,11 +522,16 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
       if (tossed) return null;
       // Pick durable facts as the session goes (only new bytes), so a long session loses none to the tail window.
       if (cfg.memory.enabled) captureFacts(sid, input.transcript_path, cwd, now, false);
-      const notice = input.agent_id ? undefined : await guardWindow(cfg, input.transcript_path, cwd);
+      let notice = input.agent_id ? undefined : await guardWindow(cfg, input.transcript_path, cwd);
       // Check the edits before Claude calls it done; only a real failure sends it back.
       if (cfg.quality.verify && !input.agent_id) {
         try {
           const v = await verifyAtStop(cfg, sid, cwd, now);
+          // A red check that does not send Claude back is still told to the user.
+          if (v.notice) {
+            recordActivity({ kind: 'verify', msg: v.notice.replace(/^grugbrain: /, ''), project: path.basename(cwd) });
+            notice = [notice, v.notice].filter(Boolean).join('\n');
+          }
           if (v.block) return { decision: 'block', reason: v.reason, ...(notice ? { systemMessage: notice } : {}) };
         } catch {
           /* best-effort */
@@ -535,7 +579,7 @@ export async function runHook(event: string, input: HookInput): Promise<HookOutp
           // /clear, compaction, or a real session ending: leave a handoff for the next one.
           if (event === 'pre-compact' || input.reason === 'clear' || prompts >= 2) {
             const h = buildHandoff(sid, input.transcript_path, cwd, cfg.handoff.maxTokens, cfg.handoff.git);
-            if (h) saveHandoff(h);
+            if (h) saveHandoff(h, event === 'pre-compact' ? 'pre-compact' : input.reason === 'clear' ? 'clear' : 'end');
           }
         } catch {
           /* best-effort */
@@ -661,7 +705,7 @@ function idleAlert(cfg: ReturnType<typeof loadConfig>, sid: string, cwd: string,
   if (cfg.handoff.enabled) {
     try {
       const h = buildHandoff(sid, transcript, cwd, cfg.handoff.maxTokens, cfg.handoff.git);
-      if (h) saveHandoff(h);
+      if (h) saveHandoff(h, 'idle');
     } catch {
       /* best-effort */
     }
@@ -724,7 +768,7 @@ function contextAlert(cfg: ReturnType<typeof loadConfig>, sid: string, cwd: stri
   if (cfg.handoff.enabled) {
     try {
       const h = buildHandoff(sid, transcript, cwd, cfg.handoff.maxTokens, cfg.handoff.git);
-      if (h) saveHandoff(h);
+      if (h) saveHandoff(h, 'context alert');
     } catch {
       /* best-effort */
     }
@@ -781,6 +825,9 @@ export function wantsContent(cmd: string): boolean {
 
 export type ShrinkKind = 'testsum' | 'trim' | 'cmdrules' | 'json';
 
+/** A test summary caps itself below this. */
+const SUMMARY_KEEP_CHARS = 16_000;
+
 /**
  * The output-shortening chain shared by the PostToolUse hook and `grug exec` (other apps):
  * command rules, test summary, JSON compaction, head/tail trim, then a pointer to the untouched original.
@@ -789,7 +836,9 @@ export function shrinkToolText(cfg: ReturnType<typeof loadConfig>, tool: string,
   let text = original;
   let kind: ShrinkKind | null = null;
   let ruleName = '';
-  if (cfg.commandRules.enabled && tool === 'Bash') {
+  // Text the command only prints (git show, a log file) is what was asked for, not runner noise.
+  const printed = tool === 'Bash' && onlyContent(cmd);
+  if (cfg.commandRules.enabled && tool === 'Bash' && !printed) {
     const c = applyCommandRules(cmd, text, cfg.commandRules.minChars);
     if (c.changed) {
       text = c.text;
@@ -797,14 +846,15 @@ export function shrinkToolText(cfg: ReturnType<typeof loadConfig>, tool: string,
       ruleName = c.rule || '';
     }
   }
-  if (cfg.testSummary.enabled && tool === 'Bash') {
+  if (cfg.testSummary.enabled && tool === 'Bash' && !printed) {
     const s = summarizeTestOutput(text, cfg.testSummary.minChars);
     if (s.changed) {
       text = s.text;
       kind = 'testsum';
     }
   }
-  if (cfg.commandRules.json) {
+  // A command that reads data as it is (cat, jq) keeps every field; MCP results are still compacted.
+  if (cfg.commandRules.json && !(tool === 'Bash' && readsData(cmd))) {
     const j = compactJson(text, cfg.commandRules.jsonMinChars);
     if (j.changed) {
       text = j.text;
@@ -812,9 +862,12 @@ export function shrinkToolText(cfg: ReturnType<typeof loadConfig>, tool: string,
     }
   }
   if (cfg.proxy.trimToolResults) {
+    // An MCP result (a document, a mail thread, page text) is content too.
+    const threshold = tool.startsWith('mcp__') || wantsContent(cmd) ? Math.max(cfg.proxy.trimThresholdChars, cfg.proxy.trimContentChars) : cfg.proxy.trimThresholdChars;
     const r = trimToolOutput(text, {
       // Content Claude asked to see (cat, sed -n, grep, git diff...) keeps the generous limit; only noisy runs are cut early.
-      thresholdChars: wantsContent(cmd) ? Math.max(cfg.proxy.trimThresholdChars, cfg.proxy.trimContentChars) : cfg.proxy.trimThresholdChars,
+      // A test summary already keeps every failure: do not cut its middle out again.
+      thresholdChars: kind === 'testsum' ? Math.max(threshold, SUMMARY_KEEP_CHARS) : threshold,
       keepHeadChars: cfg.proxy.trimKeepHeadChars,
       keepTailChars: cfg.proxy.trimKeepTailChars,
       saveFull: () => saveFullOutput(original, scratchpad)
@@ -842,6 +895,14 @@ function saveFullOutput(full: string, scratchpad?: string): string | null {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `grug-out-${createHash('sha1').update(full).digest('hex').slice(0, 12)}.txt`);
   if (!fs.existsSync(file)) fs.writeFileSync(file, full);
+  else {
+    // The pointer is handed out again now: age pruning must count from here.
+    try {
+      fs.utimesSync(file, new Date(), new Date());
+    } catch {
+      /* best-effort */
+    }
+  }
   return file;
 }
 
@@ -883,6 +944,11 @@ export function lastAssistantText(file?: string): string {
     /* no transcript */
   }
   return '';
+}
+
+/** The desktop app hides hook systemMessages and grug-live's band shows the figures: no need to compute the summary. */
+function bandShown(): boolean {
+  return process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' && fs.existsSync(path.join(paths.home(), 'plugins', 'grug-live'));
 }
 
 function cliPath(): string {

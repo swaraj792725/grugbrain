@@ -1,6 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { slimText } from '../hooks/slim.ts'
+
 const slim = { plugins: ['small-business'], skills: ['anthropic-skills:docx'] }
 
 function world(on: On, answer: unknown = slim) {
@@ -25,4 +27,11 @@ test('grug missing or saying nothing changes nothing', async ($, on) => {
   const text = '- small-business:ad-manager: Ads.'
   const r: any = await ($ as any).prompt.attachment({ type: 'skill_listing', text, origin: { kind: 'engine' } })
   expect(r.text).toBe(text)
+})
+
+test('a connector heading with spaces ends an off plugin\'s instruction block', async () => {
+  const text = '## plugin:data:x\nuse x\n## Inner heading here\nmore\n\n## claude.ai Slack\nslack rules'
+  expect(slimText(text, { plugins: ['data'], skills: [] })).toBe('## claude.ai Slack\nslack rules')
+  const next = '## plugin:data:x\nuse x\n## plugin:design:Some Server\nkeep'
+  expect(slimText(next, { plugins: ['data'], skills: [] })).toBe('## plugin:design:Some Server\nkeep')
 })

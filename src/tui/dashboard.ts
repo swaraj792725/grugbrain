@@ -11,10 +11,10 @@ import { loadTune } from '../recalltune.js';
 import { loadAdoption } from '../adoption.js';
 import { loadMemory, projectName, score } from '../memory/store.js';
 import { proxyHealth } from '../proxy/server.js';
-import { Activity, readActivity, summarize, Summary, trafficCheck } from '../stats.js';
+import { Activity, readActivity, readRequests, summarize, Summary, trafficCheck } from '../stats.js';
 import { computeSavings, SavingPart, Savings } from '../savings.js';
-import { bigText, boldFg, colorBar, donut, ease, fg, PALETTE, pulse, SPINNER } from './visual.js';
-import { fmtTokens, fmtUsd, priceFor } from '../tokens.js';
+import { bigText, boldFg, clip, colorBar, donut, ease, fg, PALETTE, pulse, SPINNER, visibleWidth, wrap } from './visual.js';
+import { cacheReadMult, fmtTokens, fmtUsd, priceFor } from '../tokens.js';
 import { cachedUpdate } from '../update.js';
 import { measureBaseline } from '../baseline.js';
 import * as fs from 'node:fs';
@@ -31,9 +31,8 @@ const cyan = esc('36');
 const orange = esc('38;5;208');
 const inverse = esc('7');
 
-const visible = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
 function pad(s: string, n: number, right = false): string {
-  const len = [...visible(s)].length;
+  const len = visibleWidth(s);
   if (len >= n) return s;
   return right ? ' '.repeat(n - len) + s : s + ' '.repeat(n - len);
 }
@@ -61,7 +60,17 @@ interface Data {
   week: Summary;
   day: Summary;
   savings: Savings;
+  day24: Savings;
   acts: Activity[];
+  /** Read from disk only when a tab first needs them, then reused by every frame until the next reload. */
+  health?: ReturnType<typeof health>;
+  cfg?: ReturnType<typeof loadConfig>;
+  update?: ReturnType<typeof cachedUpdate>;
+  bench?: Bench | null;
+  tune?: ReturnType<typeof loadTune>;
+  adoption?: ReturnType<typeof loadAdoption>;
+  memory?: MemoryView;
+  advice?: { proxyUp: boolean | null; list: Advice[] };
 }
 
 interface State {
@@ -79,26 +88,57 @@ interface State {
   /** Newest activity seen at the last reload, for the "just now" flash. */
   flash?: { text: string; until: number };
   seenTs?: number;
+  /** Lines scrolled down in the live view. */
+  scroll?: number;
 }
 
 const TABS = ['Overview', 'Savings', 'Activity', 'Memory', 'Advice'];
 
 function loadData(): Data {
   const now = Date.now();
-  const week = summarize(now - 7 * DAY);
-  return { loadedAt: now, all: summarize(0), week, day: summarize(now - DAY), savings: computeSavings(now - 7 * DAY, week), acts: readActivity(800).filter((a) => !a.tag) };
+  // The logs are read and parsed once and shared by the three windows.
+  const input = { requests: readRequests(), activity: readActivity(50000) };
+  const week = summarize(now - 7 * DAY, input);
+  const day = summarize(now - DAY, input);
+  return {
+    loadedAt: now,
+    all: summarize(0, input),
+    week,
+    day,
+    savings: computeSavings(now - 7 * DAY, week),
+    day24: computeSavings(now - DAY, day),
+    acts: input.activity.filter((a) => !a.tag).slice(-800)
+  };
 }
 const dataOf = (st: State): Data => st.data || (st.data = loadData());
 const DAY = 86400000;
+const healthOf = (d: Data) => (d.health ??= health());
+const configOf = (d: Data) => (d.cfg ??= loadConfig());
+
+/** Size and time of the files the dashboard reads: unchanged means there is nothing new to load. */
+export function logStamp(): string {
+  return [paths.events(), paths.activity(), paths.memory()]
+    .map((f) => {
+      try {
+        const s = fs.statSync(f);
+        return `${s.mtimeMs}:${s.size}`;
+      } catch {
+        return '-';
+      }
+    })
+    .join('|');
+}
 
 function header(st: State, width: number): string[] {
-  const h = health();
-  const cfg = loadConfig();
+  const d = dataOf(st);
+  const h = healthOf(d);
+  const cfg = configOf(d);
   const ok = (b: boolean) => (b ? green('✓') : red('✗'));
   const proxy = st.proxyUp === null ? dim('…') : st.proxyUp ? green(`● up :${cfg.port}`) : red('● down');
-  const upd = cachedUpdate();
+  if (d.update === undefined) d.update = cachedUpdate();
+  const upd = d.update;
   const live = st.frame === undefined ? dim('·') : green(SPINNER[st.frame % SPINNER.length]);
-  const synced = st.data ? dim(`synced ${Math.max(0, Math.round((Date.now() - st.data.loadedAt) / 1000))}s ago`) : '';
+  const synced = dim(`synced ${Math.max(0, Math.round((Date.now() - d.loadedAt) / 1000))}s ago`);
   const problems = [
     st.proxyUp === false ? 'proxy' : '',
     h.hooks ? '' : 'hooks',
@@ -111,11 +151,13 @@ function header(st: State, width: number): string[] {
   const line1 = `${orange(bold(' ᕦ(ò_ó)ᕤ grugbrain'))} ${dim('v' + VERSION)} ${live} ${synced}${upd?.newer ? ' ' + yellow(`⬆ ${upd.latest} available (grug update)`) : ''}   ${status}   ${dim('short answers:')} ${cyan(cfg.terse)}`;
   const tabs = TABS.map((t, i) => (i === st.tab ? inverse(` ${i + 1} ${t} `) : dim(` ${i + 1} ${t} `))).join('');
   const clock = dim(new Date().toLocaleTimeString());
-  return [line1, pad(tabs, width - visible(clock).length - 1) + clock, dim('─'.repeat(width))];
+  return [...wrap(line1, width), pad(tabs, width - visibleWidth(clock) - 1) + clock, dim('─'.repeat(width))];
 }
 
+const widest = (lines: string[]) => Math.max(...lines.map(visibleWidth), 0);
+
 function sideBySide(left: string[], right: string[], gap: number): string[] {
-  const lw = Math.max(...left.map((l) => [...visible(l)].length), 0);
+  const lw = widest(left);
   const n = Math.max(left.length, right.length);
   const out: string[] = [];
   for (let i = 0; i < n; i++) out.push(pad(left[i] || '', lw + gap) + (right[i] || ''));
@@ -138,15 +180,16 @@ function hero(st: State, width: number): string[] {
   const digits = shown >= 9.95 ? String(Math.round(shown)) : shown >= 0.995 ? shown.toFixed(2) : shown >= 0.0005 ? shown.toFixed(3) : shown > 0 ? '0.000' : '0';
   const big = bigText(digits + '%').map((l) => boldFg(sv.pct > 0 ? 120 : 245)(l));
   const sinceOpen = st.baseNet === undefined ? 0 : sv.netUsd - st.baseNet;
-  const day24 = computeSavings(Date.now() - DAY, d.day);
+  const day24 = d.day24;
+  const est = (s: Savings) => (s.estimated ? ' est.' : '');
   const left: string[] = [
-    bold('GRUG SAVED') + dim('  (overall, last 7 days)'),
+    bold('GRUG SAVED') + dim(`  (overall, last 7 days${sv.estimated ? ', est.' : ''})`),
     '',
     ...big,
     '',
     `${bold(money(sv.netUsd))} ${dim('kept in your pocket, out of')} ${money(sv.spendUsd + sv.netUsd)} ${dim('you would have paid')}`,
     `${colorBar(sv.pct, 28, 120)} ${dim('share of your bill')}`,
-    `${dim('Last 24 hours:')} ${bold(money(day24.netUsd))} ${dim(`(${pctText(day24.pct * 100)})`)}   ${sinceOpen >= 0.0001 ? boldFg(120)(`▲ +${money(sinceOpen)} while you watched`) : dim('live: nothing new since you opened this')}`,
+    `${dim('Last 24 hours:')} ${bold(money(day24.netUsd))} ${dim(`(${pctText(day24.pct * 100)}${est(day24)})`)}   ${sinceOpen >= 0.0001 ? boldFg(120)(`▲ +${money(sinceOpen)} while you watched`) : dim('live: nothing new since you opened this')}`,
     dim('Everything together: text grug cut out, the smaller chat, and better caching.'),
     ...(sv.pct > 0 && sv.pct < 0.01 ? [dim('Small so far: most of your bill is Claude re-reading a long chat. /clear between tasks is the big lever.')] : [])
   ];
@@ -157,12 +200,22 @@ function hero(st: State, width: number): string[] {
   const slices = parts.map((p, i) => ({ value: p.usd, color: PALETTE[i % PALETTE.length] }));
   const ring = donut(slices, 22, 11, sweep);
   const totalUsd = parts.reduce((n, p) => n + p.usd, 0) || 1;
+  const labelW = Math.max(...parts.map((p) => p.label.length), 29) + 1;
   const mark = (p: SavingPart) => (p.tier === 'measured' ? ' ' : p.tier === 'derived' ? '~' : '≈');
-  const legend = parts.slice(0, 8).map((p, i) => `${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, 30)}${pad(Math.round((p.usd / totalUsd) * 100) + '%', 5, true)} ${dim(pad(money(p.usd), 8, true))}${dim(mark(p))}`);
+  const legend = parts.slice(0, 8).map((p, i) => `${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, labelW)}${pad(Math.round((p.usd / totalUsd) * 100) + '%', 5, true)} ${dim(pad(money(p.usd), 8, true))}${dim(mark(p))}`);
   if (!parts.length) legend.push(dim('nothing saved yet: use Claude Code and this fills in'));
   else legend.push('', dim('  ~ worked out from chat sizes   ≈ estimate'));
-  const right = sideBySide(ring, [bold('WHERE IT CAME FROM'), '', ...legend], 2);
-  return width >= 112 ? sideBySide(left, right, 4) : [...left, '', ...right];
+  const key = [bold('WHERE IT CAME FROM'), '', ...legend];
+  const beside = sideBySide(ring, key, 2);
+  // Too narrow for both: the legend goes under the donut, so no figure is cut off.
+  const right = widest(beside) <= width ? beside : [...ring, '', ...key];
+  // Side by side only when the measured columns fit; the notes on the left wrap to make room.
+  const room = width - widest(right) - 4;
+  if (width >= 112 && room >= 44) {
+    const narrow = left.flatMap((l) => wrap(l, room));
+    if (widest(narrow) <= room) return sideBySide(narrow, right, 4);
+  }
+  return [...left.flatMap((l) => wrap(l, width)), '', ...right];
 }
 
 /** The live strip: pulse of the last 30 minutes, the sync status, and a flash for the newest thing grug did. */
@@ -177,7 +230,7 @@ function liveStrip(st: State, width: number): string[] {
   const last = d.acts[d.acts.length - 1];
   const f = st.frame ?? 0;
   const spin = fg(120)(SPINNER[f % SPINNER.length]);
-  const L = [`${spin} ${bold('LIVE')}  ${pulse(buckets, f)}  ${dim('grug actions per minute, last 30 min')}   ${dim(last ? `last: ${ago(last.ts)} ago` : 'waiting for Claude')}`];
+  const L = wrap(`${spin} ${bold('LIVE')}  ${pulse(buckets, f)}  ${dim('grug actions per minute, last 30 min')}   ${dim(last ? `last: ${ago(last.ts)} ago` : 'waiting for Claude')}`, width);
   if (st.flash && st.flash.until > now) L.push(`  ${boldFg(120)('✦ just now:')} ${st.flash.text.slice(0, width - 16)}`);
   else if (last) L.push(dim(`  ${last.kind}: ${last.msg}`.slice(0, width - 4)));
   return L;
@@ -206,19 +259,20 @@ function overview(st: State, width: number): string[] {
   const now = Date.now();
   const { all, week, day } = d;
   const col = (s: string) => pad(s, 15, true);
-  const row = (label: string, f: (s: Summary) => string) => `  ${pad(label, 38)}${col(f(day))}${col(f(week))}${col(f(all))}`;
+  const lw = Math.max(33, Math.min(38, width - 47));
+  const row = (label: string, f: (s: Summary) => string) => `  ${pad(label, lw)}${col(f(day))}${col(f(week))}${col(f(all))}`;
   const L: string[] = [...hero(st, width), '', ...liveStrip(st, width), ''];
-  L.push(...plainWords(d));
+  L.push(...plainWords(d).flatMap((l) => wrap(l, width, 4)));
   L.push('');
   L.push(bold('YOUR USAGE') + dim('  measured from your real Claude sessions'));
-  L.push(dim(`  ${pad('', 38)}${col('last 24 hours')}${col('last 7 days')}${col('all time')}`));
+  L.push(dim(`  ${pad('', lw)}${col('last 24 hours')}${col('last 7 days')}${col('kept logs')}`));
   L.push(row('Replies Claude wrote', (s) => s.requests.toLocaleString()));
   L.push(row('What you paid (at API prices)', (s) => fmtUsd(s.costUsd)));
   L.push(row('Text Claude read / wrote (tokens)', (s) => `${fmtTokens(s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens)}/${fmtTokens(s.outputTokens)}`));
   L.push(row('Cost of one reply', (s) => (s.requests ? fmtUsd(s.costUsd / s.requests) : '—')));
   L.push(row('Chat size re-read every reply', (s) => (s.requests ? fmtTokens((s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens) / s.requests) : '—')));
   L.push(row('Saved by Claude\'s built-in cache', (s) => green(fmtUsd(s.cacheSavedUsd))));
-  L.push(`  ${pad('Cache working? (7 days)', 38)}${bar(week.cacheHitRate, 24)} ${Math.round(week.cacheHitRate * 100)}%${dim('  higher is better')}`);
+  L.push(...wrap(`  ${pad('Cache working? (7 days)', lw)}${bar(week.cacheHitRate, 24)} ${Math.round(week.cacheHitRate * 100)}%${dim('  higher is better')}`, width));
   L.push('');
   const days: number[] = [];
   const saved: number[] = [];
@@ -228,25 +282,28 @@ function overview(st: State, width: number): string[] {
     days.push(hit?.costUsd || 0);
     saved.push(hit?.savedUsd || 0);
   }
-  L.push(`${bold('LAST 14 DAYS')}  what you paid ${cyan(spark(days))}   saved by cache ${green(spark(saved))}`);
+  L.push(...wrap(`${bold('LAST 14 DAYS')}  what you paid ${cyan(spark(days))}   saved by cache ${green(spark(saved))}`, width));
   const monthly = (week.costUsd / 7) * 30;
   const without = ((week.costUsd + d.savings.netUsd) / 7) * 30;
-  L.push(`${bold('IF THIS CONTINUES')}  about ${bold(fmtUsd(monthly))} a month` + (d.savings.netUsd > 0 ? `, instead of about ${fmtUsd(without)} without grug (${green('saves ' + fmtUsd(without - monthly))})` : ''));
-  const bench = latestBench();
+  L.push(...wrap(`${bold('IF THIS CONTINUES')}  about ${bold(fmtUsd(monthly))} a month` + (d.savings.netUsd > 0 ? `, instead of about ${fmtUsd(without)} without grug (${green('saves ' + fmtUsd(without - monthly))})` : '') + dim(' (estimate)'), width));
+  if (d.bench === undefined) d.bench = latestBench();
+  const bench = d.bench;
   if (bench) {
     const on = bench.results.filter((r: any) => r.arm === 'on');
     const off = bench.results.filter((r: any) => r.arm === 'off');
     const sum = (xs: any[], f: (r: any) => number) => xs.reduce((a, r) => a + f(r), 0);
     const oc = sum(off, (r) => r.costUsd);
     const pct = oc > 0 ? Math.round((1 - sum(on, (r) => r.costUsd) / oc) * 100) : 0;
-    L.push(`${bold('LAST BENCH')}  (${bench.model}, ${ago(bench.ts)} ago) quality ${green(`${sum(on, (r) => +r.pass)}/${on.length}`)} vs baseline ${sum(off, (r) => +r.pass)}/${off.length} · cost ${pct >= 0 ? green(`-${pct}%`) : red(`+${-pct}%`)}`);
+    const versus = bench.compare ? `vs grug with ${bench.compare}` : 'vs baseline';
+    const left = bench.excluded ? dim(` · ${bench.excluded} failed run pair(s) left out`) : '';
+    L.push(...wrap(`${bold('LAST BENCH')}  (${bench.model}, ${ago(bench.ts)} ago) quality ${green(`${sum(on, (r) => +r.pass)}/${on.length}`)} ${versus} ${sum(off, (r) => +r.pass)}/${off.length} · cost ${pct >= 0 ? green(`-${pct}%`) : red(`+${-pct}%`)}${left}`, width, 2));
   }
   if (!all.requests) {
     L.push('');
     L.push(yellow('  No API traffic recorded yet. Grug sees requests from Claude Code once the proxy is running'));
     L.push(yellow('  (the Claude Desktop chat tab does not expose its API calls; there grug helps via MCP tools + memory).'));
   }
-  return L.map((l) => l.slice(0, width * 4));
+  return L;
 }
 
 /** Every thing grug does, grouped, with bars against the biggest source. Shows the newest features too. */
@@ -257,12 +314,14 @@ function savingsView(st: State, width: number): string[] {
   const sv = d.savings;
   const parts = [...sv.parts].sort((a, b) => b.usd - a.usd);
   const maxUsd = Math.max(...parts.map((p) => p.usd), 1e-9);
-  L.push(bold('WHERE THE SAVINGS COME FROM') + dim('  last 7 days, overall estimate; ~ = worked out from chat sizes, ≈ = cache estimate'));
-  parts.forEach((p, i) => L.push(`  ${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, 28)}${colorBar(p.usd / maxUsd, 24, PALETTE[i % PALETTE.length])} ${pad(money(p.usd), 9, true)} ${dim(p.count ? p.count + '×' : '')}`));
+  L.push(...wrap(bold('WHERE THE SAVINGS COME FROM') + dim('  last 7 days, overall estimate; ~ = worked out from chat sizes, ≈ = cache estimate'), width));
+  const labelW = Math.max(...parts.map((p) => p.label.length), 27) + 1;
+  const barW = Math.max(8, Math.min(24, width - labelW - 20));
+  parts.forEach((p, i) => L.push(`  ${fg(PALETTE[i % PALETTE.length])('●')} ${pad(p.label, labelW)}${colorBar(p.usd / maxUsd, barW, PALETTE[i % PALETTE.length])} ${pad(money(p.usd), 9, true)} ${dim(p.count ? p.count + '×' : '')}`));
   if (!parts.length) L.push(dim('  nothing yet'));
-  L.push(dim(`  net ${money(sv.netUsd)} = ${money(sv.savedUsd)} saved − ${money(sv.costUsd)} grug's own additions (briefs, recalls, code hints)`));
+  L.push(...wrap(dim(`  net ${money(sv.netUsd)} = ${money(sv.savedUsd)} saved − ${money(sv.costUsd)} grug's own additions (briefs, recalls, code hints)`), width));
   L.push('');
-  L.push(bold('WHAT GRUG DID') + dim('  all time (token counts are estimates)'));
+  L.push(bold('WHAT GRUG DID') + dim('  kept logs (token counts are estimates)'));
   const k = (kind: string) => all.countByKind[kind] || 0;
   const t = (kind: string) => all.savedByKind[kind] || 0;
   const did = (label: string, tokens: number, count: number, extra = '') =>
@@ -289,12 +348,12 @@ function savingsView(st: State, width: number): string[] {
   L.push(did('auto-recall injections (cost)', t('auto-recall'), k('auto-recall'), [avg('auto-recall'), 'only when something clearly matches'].filter(Boolean).join(', ')));
   L.push(did('graph context: maps + code hints', t('graph'), k('graph'), [avg('graph'), 'find the symbol, skip the full read'].filter(Boolean).join(', ')));
   {
-    const tu = loadTune();
+    const tu = (d.tune ??= loadTune());
     const rate = tu.codeShown >= 1 ? `${Math.round((tu.codeHit / tu.codeShown) * 100)}% of code hints then used` : 'no data yet';
     L.push(did('recall usefulness', 0, Math.round(tu.codeShown), `${rate}, strictness ×${tu.strictness.toFixed(2)} (self-tuning)`));
   }
   {
-    const a = loadAdoption();
+    const a = (d.adoption ??= loadAdoption());
     const total = a.grug + a.read + a.grep + a.glob;
     L.push(did('graph-first hints', 0, k('nav'), a.navShown ? `${Math.round((a.navFollowed / a.navShown) * 100)}% followed by a ranged read; grug tools ${a.grug} vs Read/Grep/Glob ${total - a.grug}` : 'no data yet'));
   }
@@ -302,16 +361,16 @@ function savingsView(st: State, width: number): string[] {
   L.push(did('notes remembered / consolidated', 0, k('remember') + k('consolidate')));
   L.push(did('safety fallbacks (sent original)', 0, all.fallbacks));
   L.push('');
-  const cfg = loadConfig();
-  const h = health();
-  L.push(bold('IN THE CLAUDE APP'));
-  L.push(`  status line under the input box   ${h.statusLine ? green('on') : yellow('off')}  ${dim(h.statusLine ? 'shows context size, $/reply, when to /clear, cache timer, tips' + (cfg.statusLine.wrap ? ' (your own status line runs inside it)' : '') : 'grug install turns it on; grug config set statusLine.enabled true')}`);
+  const cfg = configOf(d);
+  const h = healthOf(d);
+  L.push(bold('IN CLAUDE CODE'));
+  L.push(`  status line (terminal only; the desktop app uses grug-live)   ${h.statusLine ? green('on') : yellow('off')}  ${dim(h.statusLine ? 'shows context size, $/reply, when to /clear, cache timer, tips' + (cfg.statusLine.wrap ? ' (your own status line runs inside it)' : '') : 'grug install turns it on; grug config set statusLine.enabled true')}`);
   L.push(`  /clear and cache-expiry notices   ${cfg.contextAlert.enabled ? green('on') : yellow('off')}  ${dim('also shown in the chat when a limit is crossed')}`);
-  return L.map((l) => l.slice(0, width * 4));
+  return L.flatMap((l) => wrap(l, width, 6));
 }
 
-function activity(height: number): string[] {
-  const acts = readActivity(500).filter((a) => !a.tag).slice(-Math.max(5, height)).reverse();
+function activity(st: State, height: number): string[] {
+  const acts = dataOf(st).acts.slice(-Math.max(5, height)).reverse();
   if (!acts.length) return [dim('  Nothing yet. Grug waits for Claude to do something.')];
   const color: Record<string, (s: string) => string> = {
     trim: green, cmdrules: green, json: green, dedupe: green, cache: green, 'read-guard': green, outline: green, reread: green, testsum: green, 'cache-miss': yellow, bench: orange, update: yellow, brief: cyan, recall: cyan, remember: cyan,
@@ -325,51 +384,116 @@ function activity(height: number): string[] {
   });
 }
 
-function memory(width: number): string[] {
-  const cfg = loadConfig();
+interface MemoryView {
+  nodes: number;
+  links: number;
+  projects: number;
+  rows: Array<{ project: string; count: (type: string) => number; last: number }>;
+  notes: Array<{ project: string; label: string; pinned: boolean }>;
+}
+
+function loadMemoryView(halfLifeDays: number): MemoryView {
   const db = loadMemory();
   const nodes = Object.values(db.nodes);
-  const L: string[] = [];
+  const byProject = new Map<string, typeof nodes>();
+  for (const n of nodes) {
+    const mine = byProject.get(n.project);
+    if (mine) mine.push(n);
+    else byProject.set(n.project, [n]);
+  }
   const projects = nodes.filter((n) => n.type === 'project');
-  L.push(`${bold('MEMORY GRAPH')}  ${nodes.length} nodes · ${Object.keys(db.edges).length} links · ${projects.length} projects   ${dim('press g to open graph')}`);
+  const rows = projects
+    .map((p) => {
+      const counts = new Map<string, number>();
+      let last = 0;
+      for (const n of byProject.get(p.project) || []) {
+        counts.set(n.type, (counts.get(n.type) || 0) + 1);
+        last = Math.max(last, n.updated);
+      }
+      return { project: p.project, count: (t: string) => counts.get(t) || 0, last };
+    })
+    .sort((a, b) => b.last - a.last)
+    .slice(0, 12);
+  const notes = nodes
+    .filter((n) => n.type === 'note')
+    .map((n) => ({ n, s: score(n, halfLifeDays) }))
+    .sort((a, b) => b.s - a.s)
+    .slice(0, 8)
+    .map(({ n }) => ({ project: n.project, label: n.label, pinned: !!n.data?.pinned }));
+  return { nodes: nodes.length, links: Object.keys(db.edges).length, projects: projects.length, rows, notes };
+}
+
+function memory(st: State, width: number): string[] {
+  const d = dataOf(st);
+  const cfg = configOf(d);
+  const m = (d.memory ??= loadMemoryView(cfg.memory.halfLifeDays));
+  const L: string[] = [];
+  L.push(`${bold('MEMORY GRAPH')}  ${m.nodes} nodes · ${m.links} links · ${m.projects} projects   ${dim('press g to open graph')}`);
   L.push(dim(`  graph: ${paths.graphHtml()}`));
   L.push(dim(`  vault: ${cfg.memory.vaultDir}/grugbrain  (open as Obsidian vault)`));
   L.push(dim(`  budget: ${cfg.memory.briefTokens} tok/session brief, ${cfg.memory.recallTokens} tok/recall · decay half-life ${cfg.memory.halfLifeDays}d · fold after ${cfg.memory.foldAfterDays}d`));
   L.push('');
   L.push(dim(`  ${pad('project', 24)}${pad('sessions', 10, true)}${pad('digests', 9, true)}${pad('notes', 7, true)}${pad('files', 7, true)}${pad('topics', 8, true)}   last active`));
-  const rows = projects
-    .map((p) => {
-      const mine = nodes.filter((n) => n.project === p.project);
-      const c = (t: string) => mine.filter((n) => n.type === t).length;
-      return { p, c, last: Math.max(...mine.map((n) => n.updated)) };
-    })
-    .sort((a, b) => b.last - a.last);
-  for (const { p, c, last } of rows.slice(0, 12))
-    L.push(`  ${pad(projectName(p.project).slice(0, 22), 24)}${pad(String(c('session')), 10, true)}${pad(String(c('digest')), 9, true)}${pad(String(c('note')), 7, true)}${pad(String(c('file')), 7, true)}${pad(String(c('topic')), 8, true)}   ${ago(last)} ago`);
-  if (!rows.length) L.push(dim('  Empty. Memory fills itself as you use Claude Code; nothing to do.'));
-  const notes = nodes
-    .filter((n) => n.type === 'note')
-    .sort((a, b) => score(b, cfg.memory.halfLifeDays) - score(a, cfg.memory.halfLifeDays))
-    .slice(0, 8);
-  if (notes.length) {
+  for (const { project, count, last } of m.rows)
+    L.push(`  ${pad(projectName(project).slice(0, 22), 24)}${pad(String(count('session')), 10, true)}${pad(String(count('digest')), 9, true)}${pad(String(count('note')), 7, true)}${pad(String(count('file')), 7, true)}${pad(String(count('topic')), 8, true)}   ${ago(last)} ago`);
+  if (!m.rows.length) L.push(dim('  Empty. Memory fills itself as you use Claude Code; nothing to do.'));
+  if (m.notes.length) {
     L.push('');
     L.push(bold('TOP NOTES'));
-    for (const n of notes) L.push(`  ${n.data?.pinned ? '📌' : '• '} ${dim('[' + projectName(n.project) + ']')} ${n.label.slice(0, width - 30)}`);
+    for (const n of m.notes) L.push(...wrap(`  ${n.pinned ? '📌' : '• '} ${dim('[' + projectName(n.project) + ']')} ${n.label.slice(0, 200)}`, width, 5));
   }
   return L;
 }
 
-function latestBench(): any | null {
+interface Bench {
+  model: string;
+  ts: number;
+  compare?: string;
+  results: any[];
+  /** Run pairs left out because one side errored or has no partner. */
+  excluded: number;
+}
+
+/** Only (task, run) pairs where both arms finished: a failed run costs $0 and would read as a saving. */
+function finishedPairs(results: any[]): { results: any[]; excluded: number } {
+  const runs = new Map<string, any[]>();
+  for (const r of results) {
+    const k = `${r.task}\n${r.arm}`;
+    runs.set(k, [...(runs.get(k) || []), r]);
+  }
+  const kept: any[] = [];
+  let excluded = 0;
+  for (const task of new Set(results.map((r) => r.task))) {
+    const off = runs.get(`${task}\noff`) || [];
+    const on = runs.get(`${task}\non`) || [];
+    for (let i = 0; i < Math.max(off.length, on.length); i++) {
+      if (off[i] && on[i] && off[i].error === undefined && on[i].error === undefined) kept.push(off[i], on[i]);
+      else excluded++;
+    }
+  }
+  return { results: kept, excluded };
+}
+
+/** The newest report that has at least one finished pair. */
+function latestBench(): Bench | null {
+  const dir = path.join(paths.home(), 'bench');
+  let files: string[] = [];
   try {
-    const dir = path.join(paths.home(), 'bench');
-    const f = fs.readdirSync(dir).filter((x) => x.endsWith('.json')).sort().pop();
-    if (!f) return null;
-    const full = path.join(dir, f);
-    const j = JSON.parse(fs.readFileSync(full, 'utf8'));
-    return { ...j, ts: fs.statSync(full).mtimeMs };
+    files = fs.readdirSync(dir).filter((x) => x.endsWith('.json')).sort().reverse();
   } catch {
     return null;
   }
+  for (const f of files) {
+    try {
+      const full = path.join(dir, f);
+      const j = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const pairs = finishedPairs(j.results);
+      if (pairs.results.length) return { ...j, ...pairs, ts: fs.statSync(full).mtimeMs };
+    } catch {
+      /* unreadable report */
+    }
+  }
+  return null;
 }
 
 export interface Advice {
@@ -413,8 +537,9 @@ export function advice(proxyUp: boolean | null): Advice[] {
   const opus = Object.entries(week.byModel).filter(([m]) => /opus|fable|mythos/.test(m));
   const opusCost = opus.reduce((s, [, v]) => s + v.costUsd, 0);
   if (week.costUsd > 0 && opusCost / week.costUsd > 0.6) {
-    const ratio = priceFor('claude-sonnet-5-5').input / priceFor(opus[0][0]).input;
-    const est = opusCost * 0.3 * (1 - ratio);
+    // Each model priced against its own rate: the key order of byModel must not decide the figure.
+    const sonnet = priceFor('claude-sonnet-5-5').input;
+    const est = opus.reduce((s, [m, v]) => s + v.costUsd * 0.3 * Math.max(0, 1 - sonnet / priceFor(m).input), 0);
     out.push({
       level: 'save',
       text: `${Math.round((opusCost / week.costUsd) * 100)}% of spend is top-tier models. Moving ~30% of that work (subagents, simple edits, search) to Sonnet 5.5 / Haiku 4.5 would save ≈ ${fmtUsd(est)}/week.`,
@@ -424,10 +549,15 @@ export function advice(proxyUp: boolean | null): Advice[] {
   const avgCtx = week.requests ? (week.inputTokens + week.cacheReadTokens + week.cacheWriteTokens) / week.requests : 0;
   if (week.requests >= 20 && avgCtx > 150000) {
     const perReply = week.costUsd / week.requests;
+    const top = Object.entries(week.byModel).sort((a, b) => b[1].costUsd - a[1].costUsd)[0]?.[0];
+    // Only the re-read of the chat shrinks with it; output and cache writes do not.
+    const half = (week.cacheReadTokens * priceFor(top).input * cacheReadMult(top)) / 1e6 / 2;
+    const window = cfg.autoCompact.windowTokens;
+    const at = window > 0 ? `at ${fmtTokens(window)} (autoCompact.windowTokens)` : "at Claude Code's default window (autoCompact.windowTokens is 0)";
     out.push({
       level: 'save',
-      text: `Average context is ${fmtTokens(avgCtx)} tokens per reply (${fmtUsd(perReply)}/reply). Every reply re-reads it. Cost scales with context: halving it roughly halves the bill (≈ ${fmtUsd(week.costUsd / 2)}/week here).`,
-      cmd: 'grug auto-compacts at the autoCompact window and restores a handoff. Do not go below 200k: smaller windows can refill within a few turns and compact in a loop.'
+      text: `Average context is ${fmtTokens(avgCtx)} tokens per reply (${fmtUsd(perReply)}/reply). Every reply re-reads it. Halving it would save about ${fmtUsd(half)}/week (estimate: counts only the re-read of the chat at cache-read price).`,
+      cmd: `grug auto-compacts ${at} and restores a handoff.${window > 0 && cfg.autoCompact.guard ? ' If sessions start too big for it, grug raises it by itself.' : ''}`
     });
   }
   const base = week.requests >= 20 ? measureBaseline() : null;
@@ -466,26 +596,44 @@ export function advice(proxyUp: boolean | null): Advice[] {
   return out;
 }
 
-function adviceView(st: State): string[] {
-  const L: string[] = [bold('WHAT GRUG WOULD DO NEXT') + dim('  (things grug cannot change on its own, ranked)'), ''];
-  for (const a of advice(st.proxyUp)) {
+function adviceView(st: State, width: number): string[] {
+  const d = dataOf(st);
+  if (!d.advice || d.advice.proxyUp !== st.proxyUp) d.advice = { proxyUp: st.proxyUp, list: advice(st.proxyUp) };
+  const L: string[] = [...wrap(bold('WHAT GRUG WOULD DO NEXT') + dim('  (things grug cannot change on its own, ranked)'), width), ''];
+  for (const a of d.advice.list) {
     const tag = a.level === 'fix' ? red('[fix] ') : a.level === 'save' ? green('[save]') : cyan('[info]');
-    L.push(`  ${tag} ${a.text}`);
-    if (a.cmd) L.push(`         ${dim('→')} ${cyan(a.cmd)}`);
+    L.push(...wrap(`  ${tag} ${a.text}`, width, 9));
+    if (a.cmd) L.push(...wrap(`         ${dim('→')} ${cyan(a.cmd)}`, width, 11));
   }
   return L;
 }
 
-export function renderOnce(st: State, width = process.stdout.columns || 100, height = process.stdout.rows || 40): string {
+/** The screen in three pieces, every line cut to the width. */
+function screen(st: State, width: number, height: number): { head: string[]; body: string[]; foot: string[] } {
   const w = Math.max(60, Math.min(140, width));
   let body: string[];
   if (st.tab === 0) body = overview(st, w);
   else if (st.tab === 1) body = savingsView(st, w);
-  else if (st.tab === 2) body = activity(height - 6);
-  else if (st.tab === 3) body = memory(w);
-  else body = adviceView(st);
-  const footer = dim('  1-5/←→ switch · g open memory graph · r refresh · q quit');
-  return [...header(st, w), ...body, '', footer].join('\n');
+  else if (st.tab === 2) body = activity(st, height - 6);
+  else if (st.tab === 3) body = memory(st, w);
+  else body = adviceView(st, w);
+  const footer = dim('  1-5/←→ switch · ↑↓ scroll · g open memory graph · r refresh · q quit');
+  const fit = (lines: string[]) => lines.map((l) => clip(l, w));
+  return { head: fit(header(st, w)), body: fit(body), foot: fit(['', footer]) };
+}
+
+/** The whole tab, however long. */
+export function renderOnce(st: State, width = process.stdout.columns || 100, height = process.stdout.rows || 40): string {
+  const { head, body, foot } = screen(st, width, height);
+  return [...head, ...body, ...foot].join('\n');
+}
+
+/** One live frame: never taller than the terminal, so nothing scrolls away; `st.scroll` moves the body. */
+export function frame(st: State, width = process.stdout.columns || 100, height = process.stdout.rows || 40): string {
+  const { head, body, foot } = screen(st, width, height);
+  const room = Math.max(1, height - head.length - foot.length);
+  st.scroll = Math.max(0, Math.min(st.scroll || 0, body.length - room));
+  return [...head, ...body.slice(st.scroll, st.scroll + room), ...foot].slice(0, Math.max(1, height)).join('\n');
 }
 
 export function openPath(p: string): void {
@@ -518,8 +666,10 @@ export async function runDashboard(opts: { once?: boolean } = {}): Promise<void>
   const out = process.stdout;
   out.write('\x1b[?1049h\x1b[?25l');
   st.frame = 0;
+  let stamp = '';
   const reload = () => {
     const prevTs = st.seenTs;
+    stamp = logStamp();
     st.data = loadData();
     const newest = st.data.acts[st.data.acts.length - 1];
     if (newest && prevTs !== undefined && newest.ts > prevTs) st.flash = { text: `${newest.kind}: ${newest.msg}`, until: Date.now() + 4000 };
@@ -532,7 +682,7 @@ export async function runDashboard(opts: { once?: boolean } = {}): Promise<void>
   // One write per frame, line by line with erase-to-end, so nothing flickers.
   const draw = () => {
     st.shown = ease(st.shown ?? 0, st.data ? st.data.savings.pct * 100 : 0);
-    out.write('\x1b[H' + renderOnce(st).split('\n').map((l) => l + '\x1b[K').join('\n') + '\x1b[J');
+    out.write('\x1b[H' + frame(st).split('\n').map((l) => l + '\x1b[K').join('\n') + '\x1b[J');
   };
   const cleanup = () => {
     out.write('\x1b[?25h\x1b[?1049l');
@@ -544,7 +694,10 @@ export async function runDashboard(opts: { once?: boolean } = {}): Promise<void>
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', async (key: string) => {
     if (key === 'q' || key === '\u0003' || key === '\u001b') return cleanup();
-    if (key >= '1' && key <= String(TABS.length)) st.tab = Number(key) - 1;
+    const tab = st.tab;
+    if (key === '\u001b[A') st.scroll = (st.scroll || 0) - 3;
+    else if (key === '\u001b[B') st.scroll = (st.scroll || 0) + 3;
+    else if (key >= '1' && key <= String(TABS.length)) st.tab = Number(key) - 1;
     else if (key === '\t' || key === '\u001b[C') st.tab = (st.tab + 1) % TABS.length;
     else if (key === '\u001b[D') st.tab = (st.tab + TABS.length - 1) % TABS.length;
     else if (key === 'g') {
@@ -555,6 +708,7 @@ export async function runDashboard(opts: { once?: boolean } = {}): Promise<void>
       await probe();
       reload();
     }
+    if (st.tab !== tab) st.scroll = 0;
     out.write('\x1b[2J');
     draw();
   });
@@ -564,13 +718,14 @@ export async function runDashboard(opts: { once?: boolean } = {}): Promise<void>
   });
   out.write('\x1b[2J');
   draw();
-  // Animation: ~8 frames a second (spinner, donut sweep, count-up); data reloads every 2 s.
+  // Animation: ~8 frames a second (spinner, donut sweep, count-up). Data reloads when a log changed, and
+  // once a minute anyway so the 24 h and 7 d windows move on.
   setInterval(() => {
     st.frame = (st.frame ?? 0) + 1;
     draw();
   }, 120);
   setInterval(async () => {
     await probe();
-    reload();
-  }, 2000);
+    if (logStamp() !== stamp || Date.now() - (st.data?.loadedAt ?? 0) >= 60000) reload();
+  }, 5000);
 }
