@@ -776,7 +776,7 @@ function readKey(file: string, ti: any, agent?: string): string {
 /** True when the command's output is the point (file text, diffs, search hits, data), not build noise. */
 export function wantsContent(cmd: string): boolean {
   const parts = cmd.split(/&&|\|\||;|\n/).map((x) => x.trim().replace(/^(cd\s+\S+\s*)/, ''));
-  return parts.some((c) => /^(sudo\s+)?(cat|sed|awk|head|tail|grep|rg|ag|find|ls|tree|jq|git\s+(diff|show|log|blame|grep|status)|diff|nl|less|bat|curl|wc|sort|uniq|cut|xxd|od|strings)\b/.test(c));
+  return parts.some((c) => /^(sudo\s+)?(cat|sed|awk|head|tail|grep|rg|ag|find|ls|tree|jq|pdftotext|git\s+(diff|show|log|blame|grep|status)|diff|nl|less|bat|curl|wc|sort|uniq|cut|xxd|od|strings)\b/.test(c));
 }
 
 export type ShrinkKind = 'testsum' | 'trim' | 'cmdrules' | 'json';

@@ -1922,7 +1922,8 @@ i=$f; while [ $i -le $l ]; do if [ $i -eq 3 ]; then printf '  \\n'; else printf 
     stubBin({ pdftotext: PDFTOTEXT });
     const d = await preRead('p1', cwd, f, { pages: '1-10' });
     expect(d.hookSpecificOutput.permissionDecision).toBe('deny');
-    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/12 pages.*asks for 10.*pdf_text.*repeat the same Read/);
+    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/12 pages.*asks for 10.*pdftotext -layout.*repeat the same Read/);
+    expect(d.hookSpecificOutput.permissionDecisionReason).not.toMatch(/pdf_text|grugbrain \w+ tool/); // a shell command works in every app; the MCP tool is often not loaded
     expect(await preRead('p1', cwd, f, { pages: '1-10' })).toBeNull(); // repeat: allowed
     expect(await preRead('p1', cwd, f, { pages: '2-3' })).toBeNull(); // small request
     expect(await preRead('p1', cwd, f, { pages: '5' })).toBeNull();
@@ -1959,7 +1960,8 @@ i=$f; while [ $i -le $l ]; do if [ $i -eq 3 ]; then printf '  \\n'; else printf 
       ffmpeg: 'for a; do last="$a"; done; printf "FAKEJPEGDATA" > "$last"'
     });
     const d = await preRead('v1', cwd, v);
-    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/video_frames/);
+    expect(d.hookSpecificOutput.permissionDecisionReason).toMatch(/ffmpeg -y -i .*tile=4x3.*sheet\.jpg/);
+    expect(d.hookSpecificOutput.permissionDecisionReason).not.toMatch(/video_frames/);
     expect(await preRead('v1', cwd, v)).toBeNull(); // repeat allowed
     const r = handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'video_frames', arguments: { path: v, count: 4 } } });
     const [text, img] = r.result.content;

@@ -4,7 +4,7 @@
  */
 
 const SETUP = /^(cd|export|echo)(\s|$)/;
-const CONTENT = /^(cat|sed|head|tail|grep|rg|jq|git(\s+(-[Cc]\s+\S+|--no-pager))*\s+(show|log|diff|blame))(\s|$)/;
+const CONTENT = /^(cat|sed|head|tail|grep|rg|jq|pdftotext|git(\s+(-[Cc]\s+\S+|--no-pager))*\s+(show|log|diff|blame))(\s|$)/;
 const DATA = /^(cat|jq|sed|head|tail)(\s|$)/;
 
 /** First command of every pipeline/chain segment, without setup, VAR= prefixes or sudo. */
