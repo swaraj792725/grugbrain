@@ -48,6 +48,7 @@ function prune(force?: boolean): void {
 const toolsFile = () => path.join(paths.home(), 'maintain-tools');
 const TOOLS_EVERY_MS = 60 * 60 * 1000;
 const TOOLS_BUDGET_MS = 3000;
+const TOOLS_BUILD_MS = 25000;
 
 /**
  * Bring the tool-use index up to date and rewrite app-slim.json. Outside the memory lock: it has its own file.
@@ -64,9 +65,17 @@ export function toolUpkeep(force?: boolean): void {
         /* never ran */
       }
     }
+    // The first build reads two weeks of transcripts (about two minutes of work on a busy machine): longer turns
+    // until it is complete, so the first plan comes within the hour and not within the day. After that one short pass.
+    let building = true;
+    try {
+      building = fs.readFileSync(toolsFile(), 'utf8') !== 'done';
+    } catch {
+      /* never ran */
+    }
     const start = Date.now();
     let more = true;
-    while (more && Date.now() - start < TOOLS_BUDGET_MS) more = updateToolUse().more;
+    while (more && Date.now() - start < (building ? TOOLS_BUILD_MS : TOOLS_BUDGET_MS)) more = updateToolUse().more;
     fs.writeFileSync(toolsFile(), more ? 'more' : 'done');
     writeAppSlim();
   } catch {

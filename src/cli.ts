@@ -25,7 +25,7 @@ import { estimateTokens } from './tokens.js';
 const argv = process.argv.slice(2).filter((a) => a !== '--from=grugbrain');
 const flags = new Set(argv.filter((a) => a.startsWith('--')));
 // Flags that take a value: `--dir path` must not leak `path` into the positional words.
-const VALUE_FLAGS = new Set(['--dir', '--port', '--budget', '--model', '--runs', '--tasks', '--days', '--sid']);
+const VALUE_FLAGS = new Set(['--dir', '--port', '--budget', '--model', '--runs', '--tasks', '--days', '--sid', '--compare', '--app', '--from']);
 const pos = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && VALUE_FLAGS.has(argv[i - 1])));
 const cmd = pos[0] || 'help';
 
@@ -293,7 +293,9 @@ async function main() {
           else if (plan.off === 'no tool search') console.log('ℹ️  tool placement: waits for tool search (above); without it a deferred tool could not be loaded');
           else if (!plan.tools.length) console.log('✅ tool placement: no tool worth putting behind tool search');
           else {
-            console.log(`✅ tool placement: ${plan.tools.length} tool(s) go behind tool search, ~${k(plan.tokens)} tokens per reply`);
+            console.log(`✅ tool placement: ${plan.tools.length} tool(s) go behind tool search, up to ~${k(plan.tokens)} tokens per reply in a chat that carries them all`);
+            if (plan.shared.length)
+              console.log(`   ${plan.shared.length} of them (~${k(plan.sharedTokens)} tokens) the app also leaves out by itself in some chats: not counted as grug's saving`);
             const e = deferEffect();
             console.log(
               e.cut

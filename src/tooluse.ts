@@ -43,6 +43,8 @@ const NEW_MS = 5 * DAY;
 const HOLD_MS = 3 * DAY;
 /** A tool the app itself deferred this recently is left to the app. */
 const MIXED_MS = 14 * DAY;
+/** A definition counts as sent today when a request carried it within this long of the newest request seen. */
+const RECENT_MS = 7 * DAY;
 const SAVED_KEEP_DAYS = 35;
 const MAX_READ = 16 * 1024 * 1024;
 /** One pass reads at most this much (about 1-2 s on a busy laptop); the rest waits for the next pass, newest first. */
@@ -142,7 +144,8 @@ interface Db {
   v: number;
   files: Record<string, FileState>;
   tools: ToolTable;
-  plan?: { at: number; tools: string[] };
+  /** `shared`: planned tools the app also defers by itself in some chats; left out, never credited */
+  plan?: { at: number; tools: string[]; shared?: string[] };
   /** when a pass first read everything that was waiting: no plan from half the picture */
   full?: number;
 }
@@ -151,13 +154,16 @@ const dbFile = () => path.join(paths.home(), 'tooluse.json');
 
 function loadDb(): Db {
   const r = readJson<Db>(dbFile());
-  const d: any = r.ok && r.value && r.value.v === SCAN_VERSION && typeof r.value.files === 'object' ? r.value : null;
+  const raw: any = r.ok && r.value && typeof r.value === 'object' ? r.value : null;
   const db: Db = { v: SCAN_VERSION, files: {}, tools: {} };
+  // The plan outlives a change of the index format: the app goes on deferring by it, and a scan that had
+  // forgotten it would take those tools for ones the app defers by itself.
+  if (raw?.plan && Array.isArray(raw.plan.tools) && typeof raw.plan.at === 'number') db.plan = { at: raw.plan.at, tools: names(raw.plan.tools), shared: names(raw.plan.shared) };
+  const d: any = raw && raw.v === SCAN_VERSION && raw.files && typeof raw.files === 'object' ? raw : null;
   if (!d) return db;
   // damaged entries are dropped, not trusted
   for (const [file, st] of Object.entries<any>(d.files || {})) if (st && Array.isArray(st.segs)) db.files[file] = st;
   for (const [name, row] of Object.entries<any>(d.tools || {})) if (!unsafeName(name) && Array.isArray(row) && row.length === 5) db.tools[name] = row as ToolTable[string];
-  if (d.plan && Array.isArray(d.plan.tools)) db.plan = d.plan;
   if (typeof d.full === 'number') db.full = d.full;
   return db;
 }
@@ -363,6 +369,7 @@ function noteRow(db: Db, st: FileState, e: any, ts: number): void {
 function noteShape(db: Db, st: FileState, shape: { tools: any[] }, ts: number): void {
   const tools = shape.tools.filter((t) => t && typeof t.name === 'string' && !unsafeName(t.name));
   const planned = new Set(db.plan?.tools || []);
+  const shared = new Set(db.plan?.shared || []);
   // Without ToolSearch tool search is off: everything is inline by force, nothing to learn. A planned
   // tool it carries is not being left out, so nothing may be credited after it either.
   if (!tools.some((t) => t.name === 'ToolSearch')) {
@@ -393,10 +400,12 @@ function noteShape(db: Db, st: FileState, shape: { tools: any[] }, ts: number): 
     row[2] = Math.max(row[2], ts);
     row[4] = Math.max(row[4], ts);
   }
-  // Left out by the plan = planned, known, not inline, and this chat lists it as deferred (or declares it).
-  const cut = [...planned].filter((n) => (rowOf(table, n)?.[0] || 0) > 0 && !inline.has(n) && deferred.has(n));
-  // a planned tool in use stays known
-  for (const n of cut) table[n][2] = Math.max(table[n][2], ts);
+  // Left out = planned, known, not inline, and this chat lists it as deferred (or declares it).
+  const left = [...planned].filter((n) => (rowOf(table, n)?.[0] || 0) > 0 && !inline.has(n) && deferred.has(n));
+  // a planned tool the app still lists stays known
+  for (const n of left) table[n][2] = Math.max(table[n][2], ts);
+  // Left out by the plan, for certain: the app defers a shared one by itself now and then, so no saving is booked for it.
+  const cut = left.filter((n) => !shared.has(n));
   st.cut = cut.length ? cut : undefined;
   st.cutTokens = cut.length ? Math.round(sizeOf(table, cut)) : undefined;
   st.shapeAt = ts;
@@ -492,9 +501,24 @@ function prune(db: Db, now: number): number {
   return n;
 }
 
+const savedFile = () => path.join(paths.home(), 'tooluse-saved.json');
+
 function save(db: Db): void {
   try {
     writeJsonAtomic(dbFile(), db);
+    // The saving per day, as a file of its own: the status line and the app's footer ask for it every few
+    // seconds, and the index itself is megabytes.
+    const days: Record<string, [number, number, number]> = {};
+    for (const st of Object.values(db.files)) {
+      const rate = (priceFor(st.model).input * cacheReadMult(st.model)) / 1e6;
+      for (const [day, row] of Object.entries(st.saved || {})) {
+        const d = (days[day] ||= [0, 0, 0]);
+        d[0] += row[0];
+        d[1] += row[1];
+        d[2] += row[1] * rate;
+      }
+    }
+    writeJsonAtomic(savedFile(), { v: SCAN_VERSION, days });
   } catch {
     /* read-only home: decide from what is in memory */
   }
@@ -502,8 +526,9 @@ function save(db: Db): void {
 
 export interface DeferGroup {
   group: string;
+  /** the group's tools the plan can act on: sent inline lately, or behind search by this plan */
   tools: string[];
-  /** tokens of the group's definitions */
+  /** tokens of those definitions */
   tokens: number;
   /** estimated share of segments that use the group */
   p: number;
@@ -514,20 +539,24 @@ export interface DeferGroup {
   used: number;
   defer: boolean;
   /** why it stays, when it does */
-  why?: 'core' | 'kept' | 'held' | 'small' | 'new' | 'mixed' | 'used';
+  why?: 'core' | 'kept' | 'held' | 'small' | 'new' | 'used';
 }
 
 export interface DeferPlan {
-  /** exact tool names to put behind tool search */
+  /** exact tool names to put behind tool search (with `off` set: the stored plan, which stands) */
   tools: string[];
-  /** tokens those definitions take in every reply */
+  /** those of them the app also defers by itself in some chats: left out, but never booked as a saving */
+  shared: string[];
+  /** tokens the planned definitions take in a reply that carries them all */
   tokens: number;
+  /** the share of `tokens` that belongs to `shared` */
+  sharedTokens: number;
   /** tokens of all definitions the requests carry inline */
   inlineTokens: number;
   groups: DeferGroup[];
   /** what the decision stands on */
   basis: { segs: number; replies: number; ctx: number; model: string };
-  /** why there is no plan, when there is none */
+  /** why no decision was taken this time */
   off?: 'off' | 'no tool search' | 'still reading' | 'no data';
 }
 
@@ -556,16 +585,19 @@ function mainModel(segs: Seg[]): string {
 export function deferPlan(opts: { now?: number; model?: string; save?: boolean; force?: boolean } = {}): DeferPlan {
   const now = opts.now ?? Date.now();
   const cfg = loadConfig();
-  const none = (off: DeferPlan['off']): DeferPlan => ({
-    tools: [],
+  const none = (off: DeferPlan['off'], tools: string[] = []): DeferPlan => ({
+    tools,
+    shared: [],
     tokens: 0,
+    sharedTokens: 0,
     inlineTokens: 0,
     groups: [],
     basis: { segs: 0, replies: DEFAULT_REPLIES, ctx: DEFAULT_CTX, model: opts.model || DEFAULT_MODEL },
     off
   });
-  // switched off: a stored plan no longer says what the requests carry
-  const gated = (off: DeferPlan['off']): DeferPlan => {
+  const slim = cfg.appSlim;
+  if (!slim?.enabled || !slim.tools) {
+    // switched off by the user: a stored plan no longer says what the requests carry
     if (opts.save) {
       const db = loadDb();
       if (db.plan) {
@@ -573,16 +605,18 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
         save(db);
       }
     }
-    return none(off);
-  };
-  const slim = cfg.appSlim;
-  if (!slim?.enabled || !slim.tools) return gated('off');
-  // Without tool search a deferred tool has no way back in; Claude Code ignores the hook's answer then.
-  if (!opts.force && !toolSearchOn()) return gated('no tool search');
+    return none('off');
+  }
   const db = loadDb();
-  if (!db.full && !opts.force) return none('still reading');
+  // From here a doubt is no decision: the stored plan stands. This process may simply not see tool search
+  // (a service or a terminal has another environment than the app), or the index is half read; emptying the
+  // plan for that would change the tool list of every new chat, and change it back an hour later.
+  const stored = db.plan?.tools || [];
+  // Without tool search a deferred tool has no way back in; Claude Code ignores the hook's answer then.
+  if (!opts.force && !toolSearchOn()) return none('no tool search', stored);
+  if (!db.full && !opts.force) return none('still reading', stored);
   const table = db.tools;
-  if (!Object.keys(table).length) return none('no data');
+  if (!Object.keys(table).length) return none('no data', stored);
 
   const segs = segmentsOf(db, now);
   const total = segs.reduce((n, s) => n + s.n, 0);
@@ -591,8 +625,15 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
   const model = opts.model || mainModel(segs);
 
   const keep = String(slim.keepTools || '').split(',').map((k) => k.trim()).filter(Boolean);
-  const before = new Set(db.plan?.tools || []);
+  const before = new Set(stored);
+  const sharedBefore = new Set(db.plan?.shared || []);
+  const sharedNow = new Set<string>();
   const held = !!db.plan && now - db.plan.at < HOLD_MS;
+  // "Lately" counts from the newest request seen (the newest inline sighting of anything), not from today:
+  // after two weeks away nothing was sent, and nothing may leave the plan for that.
+  let latest = 0;
+  for (const row of Object.values(table)) if (row[3] > latest && row[3] <= now) latest = row[3];
+  const recent = latest - RECENT_MS;
   const byGroup = new Map<string, string[]>();
   for (const name of Object.keys(table)) {
     const g = toolGroup(name);
@@ -602,37 +643,51 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
   let inlineTokens = 0;
   for (const [group, list] of byGroup) {
     list.sort();
-    // a definition no request ever carried inline (the app defers it itself) has nothing to leave out
-    const sized = list.filter((n) => table[n][0] && (table[n][3] || before.has(n)));
+    // Sent inline lately. A definition the app defers by itself has nothing to leave out, and one the app has
+    // dropped (Artifact, 9k tokens, gone since 2.1.347) must not be counted as a saving.
+    const inline = list.filter((n) => table[n][0] > 0 && table[n][3] > recent);
+    // Behind search by this plan already, and the app still lists it.
+    const ours = list.filter((n) => before.has(n) && table[n][2] > recent);
+    // Deferred in some chat with no plan of ours behind it: the app leaves it out by itself now and then (a
+    // server that connected late, say). It can go behind search for good, but who left it out cannot be told
+    // afterwards, so it is marked shared and never booked as a saving.
+    for (const n of inline) if (!before.has(n) && table[n][4] > now - MIXED_MS) sharedNow.add(n);
+    for (const n of ours) if (sharedBefore.has(n)) sharedNow.add(n);
+    const sized = [...new Set([...inline, ...ours])].sort();
     if (!sized.length) continue;
     const tokens = Math.round(sizeOf(table, sized));
     inlineTokens += tokens;
     const used = segs.filter((s) => s.g.includes(group)).length;
     const p = (used + 0.5) / (segs.length + 1);
     const even = breakEven(tokens, replies, ctx, model);
-    const wasDeferred = list.some((n) => before.has(n));
+    const wasDeferred = ours.length > 0;
     // A group already deferred stays until its use reaches the break-even point itself: no flapping,
     // since every change of the tool list costs one cache write.
     const bar = wasDeferred ? even : SAFETY * even;
-    const seen = list.map((n) => table[n][1]).filter(Boolean);
-    const row: DeferGroup = { group, tools: list, tokens, p, bar, segs: segs.length, used, defer: false };
+    const row: DeferGroup = { group, tools: sized, tokens, p, bar, segs: segs.length, used, defer: false };
     if (list.some((n) => CORE.has(n) || CORE_PREFIX.some((c) => n.startsWith(c)))) row.why = 'core';
     else if (list.some((n) => neverDefer(n, keep))) row.why = 'kept';
     else if (held) {
-      if (wasDeferred) row.defer = true;
-      else row.why = 'held';
-    } else if (tokens * 4 < MIN_CHARS) row.why = 'small';
-    else if (!wasDeferred && Math.min(...seen) > now - NEW_MS) row.why = 'new';
-    else if (list.some((n) => table[n][4] > now - MIXED_MS)) row.why = 'mixed';
+      // the set does not move while the plan is held, in either direction
+      if (wasDeferred) {
+        row.defer = true;
+        row.tools = ours;
+        row.tokens = Math.round(sizeOf(table, ours));
+      } else row.why = 'held';
+    } else if (!wasDeferred && tokens * 4 < MIN_CHARS) row.why = 'small';
+    else if (!wasDeferred && Math.min(...sized.map((n) => table[n][1] || Infinity)) > now - NEW_MS) row.why = 'new';
     else if (p >= bar) row.why = 'used';
     else row.defer = true;
     groups.push(row);
   }
   groups.sort((a, b) => Number(b.defer) - Number(a.defer) || b.tokens - a.tokens);
   const tools = groups.filter((g) => g.defer).flatMap((g) => g.tools);
+  const shared = tools.filter((n) => sharedNow.has(n));
   const plan: DeferPlan = {
     tools,
+    shared,
     tokens: groups.filter((g) => g.defer).reduce((n, g) => n + g.tokens, 0),
+    sharedTokens: Math.round(sizeOf(table, shared)),
     inlineTokens,
     groups,
     basis: { segs: segs.length, replies: Math.round(replies), ctx: Math.round(ctx), model }
@@ -642,7 +697,7 @@ export function deferPlan(opts: { now?: number; model?: string; save?: boolean; 
     const want = new Set(tools);
     // the same set keeps its date, or the hold would never run out
     if (old.length !== want.size || !old.every((n) => want.has(n))) {
-      db.plan = { at: now, tools };
+      db.plan = { at: now, tools, shared };
       // a planned tool stays known while the plan holds it
       for (const n of tools) table[n][2] = Math.max(table[n][2], now);
       save(db);
@@ -681,18 +736,17 @@ export function deferEffect(): DeferEffect {
  * loaded a tool back, priced at each chat's cache-read rate. Counted from the requests themselves.
  */
 export function deferSaved(sinceMs = 0): { replies: number; tokens: number; usd: number } {
-  const db = loadDb();
+  const r = readJson<{ v: number; days: Record<string, [number, number, number]> }>(savedFile());
+  const days = r.ok && r.value && r.value.v === SCAN_VERSION && r.value.days && typeof r.value.days === 'object' ? r.value.days : {};
   const first = Math.floor(sinceMs / DAY);
   let replies = 0;
   let tokens = 0;
   let usd = 0;
-  for (const st of Object.values(db.files)) {
-    for (const [day, row] of Object.entries(st.saved || {})) {
-      if (Number(day) < first) continue;
-      replies += row[0];
-      tokens += row[1];
-      usd += (row[1] * priceFor(st.model).input * cacheReadMult(st.model)) / 1e6;
-    }
+  for (const [day, row] of Object.entries(days)) {
+    if (Number(day) < first || !Array.isArray(row)) continue;
+    replies += Number(row[0]) || 0;
+    tokens += Number(row[1]) || 0;
+    usd += Number(row[2]) || 0;
   }
   return { replies, tokens: Math.round(tokens), usd };
 }

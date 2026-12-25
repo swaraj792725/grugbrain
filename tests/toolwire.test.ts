@@ -108,7 +108,7 @@ describe('tool plan wiring', () => {
     expect(grug('doctor')).toContain('index is still being built');
     updateToolUse();
     const out = grug('doctor');
-    expect(out).toContain('tool placement: 2 tool(s) go behind tool search, ~20.');
+    expect(out).toContain('tool placement: 2 tool(s) go behind tool search, up to ~20.');
     expect(out).toContain('not seen in a chat yet: restart the Claude app once');
     expect(out).toContain('ignores listing filters from user plugins');
     expect(out).not.toContain('not re-read');

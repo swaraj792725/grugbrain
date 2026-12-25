@@ -301,14 +301,14 @@ describe('tooluse', () => {
       deferPlan({ force: true });
       expect(index().plan).toBeUndefined();
       deferPlan({ force: true, save: true });
-      expect(index().plan).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'] });
+      expect(index().plan).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'], shared: [] });
       deferPlan({ force: true, save: true, now: NOW + 1000 });
       expect(index().plan.at).toBe(NOW);
       const cfg = loadConfig();
       cfg.appSlim.keepTools = 'mcp__big';
       saveConfig(cfg);
       deferPlan({ force: true, save: true, now: NOW + 2000 });
-      expect(index().plan).toEqual({ at: NOW + 2000, tools: [] });
+      expect(index().plan).toEqual({ at: NOW + 2000, tools: [], shared: [] });
     });
 
     it('holds a fresh plan for 3 days, but keeps a kept tool at once', () => {
@@ -331,14 +331,62 @@ describe('tooluse', () => {
       expect(groupOf('mcp__big', { now: NOW + DAY }).why).toBe('kept');
     });
 
-    it('never plans a tool the app defers by itself in some chat', () => {
+    it('plans a tool the app sometimes defers by itself, marks it shared and books no saving for it', () => {
       project();
-      append('s2', [origin(), listing(NOW - DAY, ['mcp__big__a']), shape(NOW - DAY, [def('Read')])]);
+      // one chat sends both tools inline, a newer one lists `a` as deferred with no plan behind it
+      append('s2', [origin(), shape(NOW - 2 * DAY, [def('Read'), def('mcp__big__a'), def('mcp__big__b')])]);
+      append('s3', [origin(), listing(NOW - DAY, ['mcp__big__a']), shape(NOW - DAY, [def('Read'), def('mcp__big__b')])]);
       updateToolUse();
-      expect(groupOf('mcp__big').why).toBe('mixed');
-      expect(deferPlan({ force: true }).tools).toEqual([]);
-      // two weeks later that no longer counts
-      expect(groupOf('mcp__big', { now: NOW + 14 * DAY }).why).not.toBe('mixed');
+      const plan = deferPlan({ force: true, save: true });
+      expect(plan.tools).toEqual(['mcp__big__a', 'mcp__big__b']);
+      expect(plan.shared).toEqual(['mcp__big__a']);
+      expect(plan.sharedTokens).toBeGreaterThan(9000);
+      expect(plan.sharedTokens).toBeLessThan(plan.tokens);
+      expect(index().plan.shared).toEqual(['mcp__big__a']);
+      // a chat after the plan leaves both out: only the one grug alone defers is booked
+      append('s5', [origin(), listing(NOW + 1000, ['mcp__big__a', 'mcp__big__b']), shape(NOW + 1000, [def('Read')]), reply(NOW + 2000)], NOW + 3000);
+      vi.setSystemTime(NOW + 3000);
+      updateToolUse();
+      expect(stateOf(fileOf('s5')).cut).toEqual(['mcp__big__b']);
+      // shared for as long as it stays planned, also once the app's own deferral is two weeks old
+      expect(deferPlan({ force: true, now: NOW + 20 * DAY }).shared).toEqual(['mcp__big__a']);
+    });
+
+    it('does not count a tool the app no longer sends', () => {
+      project();
+      append('s1', [shape(NOW - 10 * DAY, [def('Gone', 80000)])]);
+      // the newest requests carry everything but that one
+      append('s2', [origin(), shape(NOW - DAY, [def('Read'), def('Bash'), def('mcp__big__a'), def('mcp__big__b'), def('mcp__used__go')])]);
+      updateToolUse();
+      const plan = deferPlan({ force: true });
+      expect(index().tools.Gone[0]).toBeGreaterThan(80000);
+      expect(plan.groups.map((g) => g.group)).not.toContain('Gone');
+      expect(plan.tools).toEqual(['mcp__big__a', 'mcp__big__b']);
+      expect(plan.inlineTokens).toBeLessThan(60000);
+    });
+
+    it('lets a planned tool go once the app has dropped it', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      // ten days of requests that neither carry nor list the planned tools
+      append('s2', [origin(), shape(NOW + 10 * DAY, [def('Read'), def('Bash'), def('mcp__used__go')])], NOW + 10 * DAY);
+      vi.setSystemTime(NOW + 10 * DAY);
+      updateToolUse();
+      expect(deferPlan({ force: true, save: true }).tools).toEqual([]);
+      expect(index().plan.tools).toEqual([]);
+    });
+
+    it('moves nothing in or out while the plan is held', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      append('s2', [origin(), shape(NOW - DAY, [def('Read'), def('mcp__big__c')])]);
+      updateToolUse();
+      expect(deferPlan({ force: true, save: true, now: NOW + DAY }).tools).toEqual(['mcp__big__a', 'mcp__big__b']);
+      expect(index().plan.at).toBe(NOW);
+      expect(deferPlan({ force: true, save: true, now: NOW + 4 * DAY }).tools).toEqual(['mcp__big__a', 'mcp__big__b', 'mcp__big__c']);
+      expect(index().plan.at).toBe(NOW + 4 * DAY);
     });
 
     it('leaves out what no request ever carried inline', () => {
@@ -374,12 +422,30 @@ describe('tooluse', () => {
       expect(deferPlan().off).toBeUndefined();
     });
 
-    it('drops the stored plan when saving while gated off', () => {
+    it('lets the stored plan stand when this process cannot see tool search, and drops it when placement is switched off', () => {
       project();
       updateToolUse();
       deferPlan({ force: true, save: true });
-      deferPlan({ save: true });
+      expect(deferPlan({ save: true })).toMatchObject({ off: 'no tool search', tools: ['mcp__big__a', 'mcp__big__b'] });
+      expect(index().plan).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'], shared: [] });
+      const cfg = loadConfig();
+      cfg.appSlim.tools = false;
+      saveConfig(cfg);
+      expect(deferPlan({ save: true })).toMatchObject({ off: 'off', tools: [] });
       expect(index().plan).toBeUndefined();
+    });
+
+    it('keeps the plan across a change of the index format', () => {
+      project();
+      updateToolUse();
+      deferPlan({ force: true, save: true });
+      const file = path.join(sb.dir(), '.grug', 'tooluse.json');
+      fs.writeFileSync(file, JSON.stringify({ ...index(), v: 1 }));
+      process.env.ENABLE_TOOL_SEARCH = 'true';
+      // the index starts over, the plan does not
+      expect(deferPlan({ save: true })).toMatchObject({ off: 'still reading', tools: ['mcp__big__a', 'mcp__big__b'] });
+      updateToolUse();
+      expect(index().plan).toEqual({ at: NOW, tools: ['mcp__big__a', 'mcp__big__b'], shared: [] });
     });
 
     it('prices with the model of most replies, not of the newest chat', () => {
