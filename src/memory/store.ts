@@ -109,13 +109,26 @@ export interface NoteRef {
 const EDIT_KINDS = new Set(['decision', 'cause', 'preference', 'rule', 'fix']);
 
 /** A line of code ("Stop: [h('Stop', 120)]") or of a report ("never used, can hide: 48 skills"): pasted text, not an order. */
-const NOT_AN_ORDER = /^\w+\s*(?:[:=]\s*(?:[[{(]|async\b|function\b)|\([^)]*\)\s*[;,{]?$)|^never\s+(?!(?:need|feed|seed|embed|exceed|proceed|succeed|speed|shed|heed)\b)\w+ed\b/i;
+const NOT_AN_ORDER = /^\w+\s*(?:[:=]\s*(?:[[{(]|async\b|function\b)|\([^)]*\)\s*[;,{]?$)|^never\s+(?!(?:need|feed|seed|embed|exceed|proceed|succeed|speed|shed|heed)\b)\w+ed(?=\s*(?:$|[,:;.])|\s+(?:in|by|on|at|for|since|during|from|within|before|after|so|and|or|but)\b)/i;
 
+// "root cause", an optional short qualifier in the same sentence (here, found, "in x.ts"; "of ..." may be longer), then
+// ":" or is / was / turned out. A dot inside a name ("store.ts") does not end the sentence.
 const CAUSE_FORM =
-  /\broot cause(?:\s*:|\s+(?:is|was|turned out)\b|\s+of\b[^.]{0,80}?\b(?:is|was)\b)|\bcaused by\b|\bthe (?:bug|issue|problem|error|failure|crash) (?:was|is|comes from)\b|\b(?:fails|failed|failing|broke|breaks|happens|happened) because\b|\bthe fix (?:was|is)\b|\bfixed (?:it )?by\b/i;
+  /\broot cause(?:(?:\s+(?:here|found|confirmed|identified))?(?:\s+in(?:\s+(?:[^\s.:!?]|\.(?=\w))+){1,5}?)?(?:\s*:|\s+(?:is|was|turned out)\b)|\s+of\b(?:[^.!?]|\.(?=\w)){0,80}?(?::|\b(?:is|was|turned out)\b))|\bcaused by\b|\bthe (?:bug|issue|problem|error|failure|crash) (?:was|is|comes from)\b|\b(?:fails|failed|failing|broke|breaks|happens|happened) because\b|\bthe fix (?:was|is)\b|\bfixed (?:it )?by\b/i;
 
-/** "The root cause is a stale lock" states a cause; "find the root cause first" only names the idea. */
+// An order to look for the cause ("find the root cause first"), or "no root cause".
+const CAUSE_SOUGHT =
+  /\bno root cause\b|\b(?:find|finds|finding|look(?:ing)? for|identify|report|ask)(?:\s+(?:out|about|on|the|a|an|its|this|that|actual|real|underlying))*\s+root cause\b/i;
+// "Root cause: unknown", "the root cause is not known yet": the non-answer has to come straight after the label or the
+// verb that belongs to "root cause" and end the clause, so "Root cause: the config file was not found, so ..." and
+// "was an unknown flag" still state a cause. A sentence that opens with the search and then names the cause
+// ("Finding the root cause took a day: it was a lock") is lost: rare.
+const CAUSE_UNKNOWN =
+  /\broot cause\b(?:\s+(?:here|found|confirmed|identified))?(?:\s+(?:of|in)\b(?:(?!\b(?:is|was|remains)\b)(?:[^.!?:]|\.(?=\w))){0,80}?)?\s*(?::|\b(?:is|was|remains|turned out)\b)[\s*_]*(?:(?:still|currently|so far|as yet)\s+)?(?:unknown|unclear|not (?:yet )?(?:known|found|clear)|still open|open|to be determined|tbd)[*_]*(?=\s*(?:$|[.,;:!?()\u2014\u2013]|-\s|(?:so far|for now|yet|at|and|but|to|in)\b))/i;
+
+/** "The root cause is a stale lock" states a cause; "find the root cause first" or "root cause: unknown" does not. */
 export function statesCause(s: string): boolean {
+  if (CAUSE_SOUGHT.test(s) || CAUSE_UNKNOWN.test(s)) return false;
   const labelled = /^root cause:\s*\S/i.test(s);
   const rest = s.replace(/^root cause:\s*/i, '');
   if (labelled && !/\broot cause\b/i.test(rest)) return true; // "Root cause: <what it was>"
@@ -331,8 +344,9 @@ export function keywords(text: string, max = 5): string[] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, max).map(([w]) => w);
 }
 
-// "the fix" counts when the sentence says what it was ("the fix is to ...", "the fix: ..."), not as a label ("the fix branch").
-const NOTE_RE = /\b(?:root cause|the fix(?=:|\s+(?:was|is|for|to)\b)|fixed by|fixed it|decided|decision|we chose|chose to|because|note that|important|gotcha|workaround|caveat|todo|must not|never|always|convention)\b/i;
+// "the fix" counts when the sentence says what it was ("the fix is to ...", "the fix in x.ts was ..."), not as a label
+// ("the fix branch").
+const NOTE_RE = /\b(?:root cause|the fix(?=:|\s+(?:was|is|for|to)\b|\s+(?:in|on)(?:\s+(?:[^\s.:;,!?]|\.(?=\w))+){1,4}?\s+(?:was|is)\b)|fixed by|fixed it|decided|decision|we chose|chose to|because|note that|important|gotcha|workaround|caveat|todo|must not|never|always|convention)\b/i;
 /** "Status: all tests pass", a table row: what was going on at that moment. */
 const PROGRESS = /^(?:status|progress|update|next step|plan)\s*:|^\||(?:\s\|\s.*){2,}/i;
 
@@ -342,7 +356,7 @@ const PASSING_STATE = /(?:\bnot|n['’]t)\b[^.;]{0,30}?\b(?:merged|pushed|commit
 /** A sentence of a reply worth keeping: it states a cause, a fix, a decision, a rule or a caveat, and is not a progress line. */
 export function noteWorthy(s: string): boolean {
   // "I found one gap and fixed it", "Your doctor output shows...": talk to the user about that moment
-  return NOTE_RE.test(s) && !PASSING_STATE.test(s) && !PROGRESS.test(s) && !/^(?:let me|now i|next,? i|i|i['’](?:ll|m|ve|d)|my|you|your|you['’](?:ll|re|ve))\b/i.test(s);
+  return NOTE_RE.test(s) && !PASSING_STATE.test(s) && !PROGRESS.test(s) && !/^(?:let me|now i|next,? i|i(?![\w/.])|i['’](?:ll|m|ve|d)|my|you|your|you['’](?:ll|re|ve))\b/i.test(s);
 }
 
 export function extractNotes(text: string, max = 3): string[] {
