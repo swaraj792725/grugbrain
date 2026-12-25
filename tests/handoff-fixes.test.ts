@@ -145,6 +145,8 @@ describe('notes worth keeping', () => {
         'Checking the full-suite result on the price-fix commit before starting the fix agents.',
         '| lims (old) | 01:16, before the fix | 01:28:50 |',
         'The fix is in the pull request, which is not merged yet, so wait.',
+        'I found one real gap and fixed it in the status hook.',
+        'Your doctor output shows it working because both sessions drew the band.',
         'The fix was to take the plugin name from its own plugin.json file.',
         'The parser failed because the header row was counted as data.'
       ].join('\n'),

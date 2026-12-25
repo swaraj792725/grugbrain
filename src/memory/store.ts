@@ -341,7 +341,8 @@ const PASSING_STATE = /(?:\bnot|n['’]t)\b[^.;]{0,30}?\b(?:merged|pushed|commit
 
 /** A sentence of a reply worth keeping: it states a cause, a fix, a decision, a rule or a caveat, and is not a progress line. */
 export function noteWorthy(s: string): boolean {
-  return NOTE_RE.test(s) && !PASSING_STATE.test(s) && !PROGRESS.test(s) && !/^(let me|i'll|i will|now i|next,? i)/i.test(s);
+  // "I found one gap and fixed it", "Your doctor output shows...": talk to the user about that moment
+  return NOTE_RE.test(s) && !PASSING_STATE.test(s) && !PROGRESS.test(s) && !/^(?:let me|now i|next,? i|i|i['’](?:ll|m|ve|d)|my|you|your|you['’](?:ll|re|ve))\b/i.test(s);
 }
 
 export function extractNotes(text: string, max = 3): string[] {
