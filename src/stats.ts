@@ -27,6 +27,8 @@ export interface RequestEvent {
   ctxCutTokens?: number;
   /** Transcript message id: resumed and forked transcripts copy replies, which must count once. */
   id?: string;
+  /** When a transcript row was written (later than `ts`, the reply's own time): lets a tail read know where to stop. */
+  at?: number;
   /** First reply after an auto-compaction that ctxCut counted: its cost is charged against the smaller-chat credit. */
   compaction?: boolean;
   /** 'transcript' = measured from the session transcript (proxy not in the path). */
@@ -166,11 +168,14 @@ export function readRequests(): RequestEvent[] {
 }
 
 /**
- * The end of the request log, far enough back to hold every proxy row from `since` on. Only proxy
- * rows are in time order (transcript rows are appended late), so they alone say when to stop.
+ * The end of the request log, far enough back to hold every proxy row from `since` on. The log is in
+ * writing order: a proxy row is written at its own time, a transcript row later, at `at`. One row
+ * written before `since` means everything written from `since` on is behind it, so the read stops
+ * there (a transcript row without `at`, from an older version, says nothing).
  */
 export function readRequestsSince(since: number): RequestEvent[] {
-  const reached = (rows: RequestEvent[]) => rows.some((r) => r.source !== 'transcript' && r.ts < since);
+  const written = (r: RequestEvent) => (r.source === 'transcript' ? (r.at ?? Infinity) : r.ts + 60000);
+  const reached = (rows: RequestEvent[]) => rows.some((r) => written(r) < since);
   const cur = tailRows<RequestEvent>(paths.events(), reached);
   return reached(cur) ? cur : [...tailRows<RequestEvent>(paths.events() + '.1', reached), ...cur];
 }

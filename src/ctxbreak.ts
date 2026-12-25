@@ -44,6 +44,17 @@ function imageBlockTokens(b: any): number {
   return s ? estimateImageTokens(s.w, s.h) : 1500;
 }
 
+/**
+ * A PDF or other document block, by its size and never as base64 text. Rough: a page costs about
+ * 1.5-3k tokens and is often 50-100 KB, so ~40 bytes per token; the real figure replaces it at the next reply.
+ */
+function documentBlockTokens(b: any): number {
+  const src = b?.source || {};
+  if (src.type === 'text' && typeof src.data === 'string') return estimateTokens(src.data);
+  const b64 = typeof src.data === 'string' ? src.data.length : 0;
+  return Math.max(1500, Math.round((b64 * 0.75) / 40));
+}
+
 /** Estimated tokens of message content, block by block (also inside tool results). */
 export function contentTokens(c: any): number {
   if (typeof c === 'string') return estimateTokens(c);
@@ -51,6 +62,7 @@ export function contentTokens(c: any): number {
   return c.reduce((n: number, b: any) => {
     if (b?.type === 'text') return n + estimateTokens(b.text || '');
     if (b?.type === 'image') return n + imageBlockTokens(b);
+    if (b?.type === 'document') return n + documentBlockTokens(b);
     if (b?.type === 'tool_result') return n + contentTokens(b.content);
     return n + estimateTokens(JSON.stringify(b ?? ''));
   }, 0);

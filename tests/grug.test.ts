@@ -373,7 +373,8 @@ describe('mcp', () => {
     expect(handleMessage({ jsonrpc: '2.0', id: 2, method: 'nope' }).error.code).toBe(-32601);
     const init = handleMessage({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
     expect(init.result.protocolVersion).toBe('2025-06-18');
-    expect(init.result.instructions).toMatch(/outline/);
+    expect(init.result.instructions).toMatch(/history\(query\)/);
+    expect(init.result.instructions).not.toMatch(/outline|read_symbol|repo_map/); // only tools every tier has
     const err = handleMessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'outline', arguments: { path: '/definitely/missing' } } });
     expect(err.result.isError).toBe(true);
   });
@@ -457,7 +458,7 @@ describe('installer safety', () => {
     const j = JSON.parse(fs.readFileSync(desk, 'utf8'));
     expect(j.mcpServers['token-diet']).toBeUndefined();
     expect(j.mcpServers.other).toEqual({ command: 'x' });
-    expect(path.isAbsolute(j.mcpServers['grugbrain-chat'].command)).toBe(true);
+    expect(path.isAbsolute(j.mcpServers.grugbrain.command)).toBe(true);
   });
 });
 
@@ -4613,7 +4614,7 @@ describe('chat <-> Code bridge', () => {
   it('install points the chat at its tier and the plugin at the mailbox', () => {
     fs.mkdirSync(path.dirname(claudeDesktopConfigPath()), { recursive: true });
     expect(installDesktop().ok).toBe(true);
-    expect(JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers['grugbrain-chat'].env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
+    expect(JSON.parse(fs.readFileSync(claudeDesktopConfigPath(), 'utf8')).mcpServers.grugbrain.env).toEqual({ GRUG_CLIENT: 'claude-desktop' });
   });
 });
 

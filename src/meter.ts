@@ -185,6 +185,7 @@ function meterFile(_sessionId: string, transcriptPath: string | undefined, proxy
         ...(cut > 0 ? { ctxCutTokens: cut } : {}),
         ...(compacted ? { compaction: true } : {}),
         id,
+        at: Date.now(),
         project,
         source: 'transcript',
         ...(process.env.GRUG_TAG ? { tag: process.env.GRUG_TAG } : {})

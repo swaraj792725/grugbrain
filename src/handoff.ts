@@ -37,6 +37,8 @@ const file = (project: string, sessionId: string) => path.join(projectDir(projec
 const legacyFile = (project: string) => path.join(paths.home(), 'handoffs', `${safe(project)}.json`);
 /** A session with no end and an event this recent is taken to be still running. */
 const LIVE_MS = 5 * 60000;
+/** A chat that is compacting takes its own handoff moments later; until then it is not another chat's. */
+const COMPACTING_MS = 10 * 60000;
 const PRUNE_MS = 14 * 86400000;
 
 export function readTail(p: string, bytes: number): string {
@@ -700,6 +702,7 @@ function sessionState(h: Handoff, now: number): 'ended' | 'live' | 'quiet' {
   const lastOf = (t: string) => buf.map((e) => e.t as string).lastIndexOf(t);
   if (lastOf('end') > Math.max(lastOf('prompt'), lastOf('start'))) return 'ended';
   if (/clear|end/i.test(h.reason || '')) return 'ended';
+  if (h.reason === 'pre-compact' && now - h.ts < COMPACTING_MS) return 'live';
   return buf.some((e) => now - e.ts < LIVE_MS) ? 'live' : 'quiet';
 }
 
@@ -711,11 +714,17 @@ export function takeHandoff(project: string, sessionId: string, maxAgeHours: num
     ({ h }) => !h.consumedBy && now - h.ts <= maxAgeHours * 3600 * 1000 && (h.sessionId === sessionId) === afterCompaction
   );
   let pick = open[0];
+  let passed: typeof open = [];
   if (!afterCompaction) {
     const rated = open.map((c) => ({ ...c, state: sessionState(c.h, now) }));
-    pick = rated.find((c) => c.state === 'ended') || rated.find((c) => c.state === 'quiet')!;
+    const best = rated.find((c) => c.state === 'ended') || rated.find((c) => c.state === 'quiet');
+    pick = best!;
+    // One restore per new chat: older work that was passed over is not handed to the chat after this one.
+    // A chat that is still going writes a fresh handoff when it compacts or ends, so nothing of its own is lost.
+    if (best) passed = rated.filter((c) => c !== best && c.state !== 'live' && c.h.ts <= best.h.ts);
   }
   if (!pick) return null;
   writeJsonAtomic(pick.p, { ...pick.h, consumedBy: sessionId });
+  for (const c of passed) writeJsonAtomic(c.p, { ...c.h, consumedBy: `passed-over:${sessionId}` });
   return pick.h;
 }

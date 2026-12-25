@@ -60,7 +60,7 @@ export function buildGraphIndex(cwd: string, deadline = 0): GraphIndex | null {
   const old = loadGraphIndex(cwd);
   // Unchanged files (same mtime and size) need no second read: hand the scan what is already parsed.
   const reuse = new Map((old?.x === EXTRACTOR_V && old.root === root ? old.files : []).map((f) => [f.rel, f]));
-  const files = (scanRepo as (dir: string, maxFiles: number, deadline: number, reuse: Map<string, RepoFile>) => ReturnType<typeof scanRepo>)(root, 5000, deadline, reuse);
+  const files = scanRepo(root, 5000, deadline, reuse);
   if (!files.complete && deadline) return null;
   // Keep the relative imports (dependency chain in code hints, and importedBy of reused entries); drop the rest to keep the cache small.
   const g: GraphIndex = { v: 1, root, built: Date.now(), x: EXTRACTOR_V, files: files.map((f) => ({ ...f, imports: f.imports.filter((i) => i.startsWith('.')).slice(0, 32) })) };

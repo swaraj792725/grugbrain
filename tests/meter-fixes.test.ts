@@ -162,6 +162,26 @@ describe('metering fixes', { timeout: 60000 }, () => {
     expect(readActivity(8).map((a) => a.ts)).toEqual([97, 98, 99, 100, 101, 102, 103, 104]);
   });
 
+  it('review: with no proxy rows the request log is read from its end, up to a row written before the asked time', async () => {
+    const { paths } = await import('../src/config.js');
+    const { readRequestsSince } = await import('../src/stats.js');
+    fs.mkdirSync(paths.home(), { recursive: true });
+    const now = Date.now();
+    // One transcript row a second for 5000 s, each written at its own time.
+    const rows = (withAt: boolean) =>
+      Array.from({ length: 5000 }, (_, i) => JSON.stringify(row({ source: 'transcript', ts: now - (5000 - i) * 1000, ...(withAt ? { at: now - (5000 - i) * 1000 } : {}) }))).join('\n') + '\n';
+    fs.writeFileSync(paths.events(), rows(true));
+    const size = fs.statSync(paths.events()).size;
+    vi.mocked(fs.readSync).mockClear();
+    const got = readRequestsSince(now - 60000);
+    const bytes = vi.mocked(fs.readSync).mock.calls.reduce((n, c) => n + Number(c[3]), 0);
+    expect(bytes).toBeLessThan(size / 4);
+    expect(got.length).toBeGreaterThan(60);
+    // Rows of an older version say nothing about when they were written: all of the log is read, as before.
+    fs.writeFileSync(paths.events(), rows(false));
+    expect(readRequestsSince(now - 60000)).toHaveLength(5000);
+  });
+
   it('dash-3: summarize works from logs the caller already read', async () => {
     const { summarize } = await import('../src/stats.js');
     const s = summarize(5000, { requests: [row({ ts: 1000 }), row({ ts: 6000 })], activity: [{ ts: 6000, kind: 'trim', msg: 'x', tokens: 9 }] });
@@ -233,6 +253,42 @@ describe('metering fixes, stage B', { timeout: 60000 }, () => {
     expect(loadHandoff('p~1')?.sessionId).toBe('old');
     expect(takeHandoff('p~1', 'n', 48)?.sessionId).toBe('old');
     expect(takeHandoff('p~1', 'm', 48)).toBeNull();
+  });
+
+  it('review: one restore per new chat; older open handoffs are passed over, a running chat keeps its own', async () => {
+    const { saveHandoff, takeHandoff } = await import('../src/handoff.js');
+    const { appendBuffer } = await import('../src/memory/store.js');
+    const now = Date.now();
+    for (const s of ['older', 'old', 'newest']) {
+      appendBuffer(s, { t: 'prompt', ts: now - 3600000, text: 'work' });
+      appendBuffer(s, { t: 'end', ts: now - 3600000, reason: 'other' } as any);
+    }
+    appendBuffer('busy', { t: 'prompt', ts: now, text: 'still working' });
+    saveHandoff(hand('older', now - 9000), 'end');
+    saveHandoff(hand('old', now - 8000), 'end');
+    saveHandoff(hand('busy', now - 7000), 'context alert');
+    saveHandoff(hand('newest', now - 1000), 'end');
+    expect(takeHandoff('p~1', 'n1', 48)?.sessionId).toBe('newest');
+    expect(takeHandoff('p~1', 'n2', 48)).toBeNull();
+    expect(takeHandoff('p~1', 'busy', 48, true)?.sessionId).toBe('busy');
+  });
+
+  it('review: a chat that is compacting is not another chat\'s to take, even after a long pause', async () => {
+    const { saveHandoff, takeHandoff } = await import('../src/handoff.js');
+    const { appendBuffer } = await import('../src/memory/store.js');
+    const now = Date.now();
+    appendBuffer('slow', { t: 'prompt', ts: now - 3600000, text: 'asked an hour ago' });
+    saveHandoff(hand('slow', now - 5000), 'pre-compact');
+    expect(takeHandoff('p~1', 'n1', 48)).toBeNull();
+    expect(takeHandoff('p~1', 'slow', 48, true)?.sessionId).toBe('slow');
+  });
+
+  it('review: a PDF block is counted by its size, not as base64 text', async () => {
+    const { contextSize } = await import('../src/handoff.js');
+    const pdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'A'.repeat(800000) } };
+    const t = write('d.jsonl', [reply('d1', usage(50000)), user([{ type: 'tool_result', tool_use_id: 'x', content: [pdf] }])]);
+    expect(contextSize(t).tokens).toBeGreaterThan(51000);
+    expect(contextSize(t).tokens).toBeLessThan(80000);
   });
 
   it('meter-10: background, rejected and blocked runs give no verdict', async () => {

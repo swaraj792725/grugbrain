@@ -91,7 +91,8 @@ function extractImports(code: string, lang: string | null): string[] {
 }
 
 /** Walks a repo. With a deadline (ms epoch) the walk stops early; check `complete` on the result. */
-export function scanRepo(dir: string, maxFiles = 5000, deadline = 0): RepoFile[] & { complete?: boolean } {
+/** `reuse`: entries of an earlier scan by path; a file with the same size and change time is not read again. */
+export function scanRepo(dir: string, maxFiles = 5000, deadline = 0, reuse?: Map<string, RepoFile>): RepoFile[] & { complete?: boolean } {
   const root = path.resolve(dir);
   const ignored = gitignoreMatcher(root);
   const files: RepoFile[] & { complete?: boolean } = [];
@@ -126,6 +127,11 @@ export function scanRepo(dir: string, maxFiles = 5000, deadline = 0): RepoFile[]
         try {
           st = fs.statSync(full);
         } catch {
+          continue;
+        }
+        const kept = reuse?.get(rel);
+        if (kept && kept.bytes === st.size && kept.mtime === st.mtimeMs) {
+          files.push({ ...kept, importedBy: 0 });
           continue;
         }
         const lang = languageOf(e.name);

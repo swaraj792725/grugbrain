@@ -243,6 +243,21 @@ describe('memory-4 / x-housekeeping-3: the graph cache', () => {
     const file = fs.readdirSync(dir).find((f) => f.endsWith('.json'))!;
     expect(fs.readFileSync(path.join(dir, file), 'utf8')).not.toContain('\n');
   });
+
+  it('review: a rebuild reads only the files that changed', () => {
+    const cwd = repo(sb.dir(), { 'src/a.ts': 'export function alpha() {}\n', 'src/b.ts': 'export function beta() {}\n' });
+    buildGraphIndex(cwd);
+    // Mark the cached entries: a reused one keeps the mark, a file read again shows its real symbols.
+    const dir = path.join(paths.cache(), 'graph');
+    const file = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.json'))!);
+    const g = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const f of g.files) f.symbols = ['fromCache'];
+    fs.writeFileSync(file, JSON.stringify(g));
+    fs.writeFileSync(path.join(cwd, 'src/b.ts'), 'export function betaTwo() {}\nexport const more = 1;\n');
+    const next = buildGraphIndex(cwd)!;
+    expect(next.files.find((f) => f.rel === 'src/a.ts')!.symbols).toEqual(['fromCache']);
+    expect(next.files.find((f) => f.rel === 'src/b.ts')!.symbols).toContain('betaTwo()');
+  });
 });
 
 describe('memory-5: symbol names match as whole compound identifiers only', () => {
